@@ -37,7 +37,7 @@ class PairingCodeHelperTest {
     }
 
     @Test
-    fun `room key matches the derivation used by the Firestore rules tests`() {
+    fun `legacy room key matches the derivation used by the Firestore rules tests`() {
         // firestore.test.js: sha256("clipbridge_pair_v1:K7M9P4X2")
         assertEquals(
             ClipClassifier.sha256Hex("clipbridge_pair_v1:K7M9P4X2"),
