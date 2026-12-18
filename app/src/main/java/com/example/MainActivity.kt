@@ -107,7 +107,9 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && ClipboardSyncService.isRunning.value) {
-            ClipboardSyncService.syncNow(applicationContext)
+            // Android 10+ only lets the focused app read the clipboard, so capture here, but
+            // don't force a push: that would re-send a stale clip over newer ones from peers.
+            ClipboardSyncService.captureIfChanged(applicationContext)
         }
     }
 }

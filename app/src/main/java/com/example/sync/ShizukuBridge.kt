@@ -19,6 +19,7 @@ import rikka.shizuku.ShizukuBinderWrapper
 import rikka.shizuku.SystemServiceHelper
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 
 data class BridgeDiagnosticState(
     val shizukuInstalled: Boolean = false,
@@ -170,7 +171,20 @@ object ShizukuBridge {
             .invoke(null, wrappedBinder)
     }
 
+    // Reflection over IClipboard is costly and the background monitor reads every second,
+    // so resolve each method's overloads once per proxy class and reuse them.
+    private val clipboardMethodCache = ConcurrentHashMap<Pair<Class<*>, String>, List<Method>>()
+
     private fun findClipboardMethods(service: Any, methodName: String): List<Method> {
+        val key = service.javaClass to methodName
+        clipboardMethodCache[key]?.let { return it }
+        // Only cache successful lookups so a transient hidden-API failure can recover later.
+        return resolveClipboardMethods(service, methodName).also {
+            if (it.isNotEmpty()) clipboardMethodCache[key] = it
+        }
+    }
+
+    private fun resolveClipboardMethods(service: Any, methodName: String): List<Method> {
         ensureHiddenApiExempted()
         val candidates = linkedSetOf<Method>()
         val targetClasses = buildList<Class<*>> {
