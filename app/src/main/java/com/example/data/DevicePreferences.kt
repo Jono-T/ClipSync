@@ -2,15 +2,22 @@ package com.example.data
 
 import android.content.Context
 import android.os.Build
+import android.util.Base64
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 private val Context.clipBridgeDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -39,20 +46,23 @@ class DevicePreferences(context: Context) {
         val AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
         val AUTO_COPY_INCOMING = booleanPreferencesKey("auto_copy_incoming")
         val LAST_SYNCED_HASH = stringPreferencesKey("last_synced_hash")
+        val ROOM_SECRET = stringPreferencesKey("room_secret_v2")
     }
 
-    val configFlow: Flow<LocalSyncConfig> = appContext.clipBridgeDataStore.data.map { prefs ->
-        LocalSyncConfig(
-            deviceId = prefs[Keys.DEVICE_ID] ?: "",
-            deviceName = prefs[Keys.DEVICE_NAME] ?: defaultDeviceName(),
-            pairingCode = prefs[Keys.PAIRING_CODE] ?: "",
-            roomKey = prefs[Keys.ROOM_KEY] ?: "",
-            autoSyncEnabled = prefs[Keys.AUTO_SYNC_ENABLED] ?: true,
-            autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
-            lastSyncedHash = prefs[Keys.LAST_SYNCED_HASH] ?: "",
-            loaded = true
-        )
-    }
+    val configFlow: Flow<LocalSyncConfig> = appContext.clipBridgeDataStore.data
+        .onStart { migrateToEncryptedRoomIfNeeded() }
+        .map { prefs ->
+            LocalSyncConfig(
+                deviceId = prefs[Keys.DEVICE_ID] ?: "",
+                deviceName = prefs[Keys.DEVICE_NAME] ?: defaultDeviceName(),
+                pairingCode = prefs[Keys.PAIRING_CODE] ?: "",
+                roomKey = prefs[Keys.ROOM_KEY] ?: "",
+                autoSyncEnabled = prefs[Keys.AUTO_SYNC_ENABLED] ?: true,
+                autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
+                lastSyncedHash = prefs[Keys.LAST_SYNCED_HASH] ?: "",
+                loaded = true
+            )
+        }
 
     suspend fun ensureDeviceId(): String {
         val current = appContext.clipBridgeDataStore.data.first()[Keys.DEVICE_ID]
@@ -68,6 +78,7 @@ class DevicePreferences(context: Context) {
     }
 
     suspend fun getSnapshot(): LocalSyncConfig {
+        migrateToEncryptedRoomIfNeeded()
         val id = ensureDeviceId()
         val prefs = appContext.clipBridgeDataStore.data.first()
         return LocalSyncConfig(
@@ -86,14 +97,15 @@ class DevicePreferences(context: Context) {
         val deviceId = ensureDeviceId()
         val code = PairingCodeHelper.generateCode()
         val normalized = PairingCodeHelper.normalizeCode(code)!!
-        val roomKey = PairingCodeHelper.toRoomKey(normalized)
+        val secrets = deriveSecrets(normalized)
         appContext.clipBridgeDataStore.edit { prefs ->
             prefs[Keys.DEVICE_ID] = deviceId
             if (prefs[Keys.DEVICE_NAME].isNullOrBlank()) {
                 prefs[Keys.DEVICE_NAME] = defaultDeviceName()
             }
             prefs[Keys.PAIRING_CODE] = code
-            prefs[Keys.ROOM_KEY] = roomKey
+            prefs[Keys.ROOM_KEY] = secrets.roomKey
+            prefs[Keys.ROOM_SECRET] = secrets.masterSecretHex
             prefs[Keys.LAST_SYNCED_HASH] = ""
         }
         return getSnapshot()
@@ -103,7 +115,7 @@ class DevicePreferences(context: Context) {
         val normalized = PairingCodeHelper.normalizeCode(rawCode)
             ?: return Result.failure(IllegalArgumentException("Enter a pairing code with at least 6 letters or numbers."))
         val formatted = PairingCodeHelper.formatDisplay(normalized)
-        val roomKey = PairingCodeHelper.toRoomKey(normalized)
+        val secrets = deriveSecrets(normalized)
         val deviceId = ensureDeviceId()
         appContext.clipBridgeDataStore.edit { prefs ->
             prefs[Keys.DEVICE_ID] = deviceId
@@ -111,7 +123,8 @@ class DevicePreferences(context: Context) {
                 prefs[Keys.DEVICE_NAME] = defaultDeviceName()
             }
             prefs[Keys.PAIRING_CODE] = formatted
-            prefs[Keys.ROOM_KEY] = roomKey
+            prefs[Keys.ROOM_KEY] = secrets.roomKey
+            prefs[Keys.ROOM_SECRET] = secrets.masterSecretHex
             prefs[Keys.LAST_SYNCED_HASH] = ""
         }
         return Result.success(getSnapshot())
@@ -121,8 +134,60 @@ class DevicePreferences(context: Context) {
         appContext.clipBridgeDataStore.edit { prefs ->
             prefs.remove(Keys.PAIRING_CODE)
             prefs.remove(Keys.ROOM_KEY)
+            prefs.remove(Keys.ROOM_SECRET)
             prefs.remove(Keys.LAST_SYNCED_HASH)
         }
+    }
+
+    /** The end-to-end cipher for [roomKey], or null if it isn't the room this device is paired to. */
+    suspend fun cipherForRoom(roomKey: String): ClipCipher? {
+        migrateToEncryptedRoomIfNeeded()
+        val prefs = appContext.clipBridgeDataStore.data.first()
+        val secret = prefs[Keys.ROOM_SECRET]
+        if (secret.isNullOrBlank() || prefs[Keys.ROOM_KEY] != roomKey) return null
+        return RoomCrypto.cipherFor(
+            RoomCrypto.RoomSecrets(roomKey, secret),
+            encode = { Base64.encodeToString(it, Base64.NO_WRAP) },
+            decode = { Base64.decode(it, Base64.NO_WRAP) }
+        )
+    }
+
+    /**
+     * Devices paired before end-to-end encryption only stored the old SHA-256(code) room key.
+     * Re-derive the encrypted room from the stored pairing code once, so they move to the new
+     * room without re-pairing. The old room (and its plaintext history) is left untouched.
+     */
+    private suspend fun migrateToEncryptedRoomIfNeeded() {
+        if (!needsMigration(appContext.clipBridgeDataStore.data.first())) return
+        migrationLock.withLock {
+            val prefs = appContext.clipBridgeDataStore.data.first()
+            if (!needsMigration(prefs)) return
+            val normalized = PairingCodeHelper.normalizeCode(prefs[Keys.PAIRING_CODE].orEmpty())
+            val secrets = normalized?.let { deriveSecrets(it) }
+            appContext.clipBridgeDataStore.edit { edit ->
+                if (secrets == null) {
+                    Log.w(TAG, "Stored pairing code is unusable; unpairing so the user can pair again")
+                    edit.remove(Keys.PAIRING_CODE)
+                    edit.remove(Keys.ROOM_KEY)
+                } else {
+                    edit[Keys.ROOM_KEY] = secrets.roomKey
+                    edit[Keys.ROOM_SECRET] = secrets.masterSecretHex
+                }
+                edit.remove(Keys.LAST_SYNCED_HASH)
+            }
+        }
+    }
+
+    private fun needsMigration(prefs: Preferences): Boolean =
+        !prefs[Keys.ROOM_KEY].isNullOrBlank() && prefs[Keys.ROOM_SECRET].isNullOrBlank()
+
+    private suspend fun deriveSecrets(normalizedCode: String): RoomCrypto.RoomSecrets =
+        withContext(Dispatchers.Default) { RoomCrypto.deriveFromCode(normalizedCode) }
+
+    private companion object {
+        const val TAG = "DevicePreferences"
+        // DataStore is process-wide, so the migration guard must be too.
+        val migrationLock = Mutex()
     }
 
     suspend fun setDeviceName(name: String) {

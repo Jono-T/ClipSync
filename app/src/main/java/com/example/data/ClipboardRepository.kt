@@ -18,13 +18,32 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 class ClipboardRepository(
-    private val db: FirebaseFirestore
+    private val db: FirebaseFirestore,
+    /** Returns the end-to-end cipher for a room, or null if this device has no key for it. */
+    private val cipherProvider: suspend (roomKey: String) -> ClipCipher?
 ) {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        ),
+        DevicePreferences(context.applicationContext)::cipherForRoom
     )
+
+    private suspend fun requireCipher(validKey: String): ClipCipher =
+        cipherProvider(validKey)
+            ?: throw IllegalStateException("Missing encryption key for this room. Re-enter the pairing code.")
+
+    /** Swaps the encrypted payload for plaintext; drops clips that don't decrypt with our key. */
+    private fun decryptItem(item: ClipboardItem, cipher: ClipCipher): ClipboardItem? {
+        val plaintext = cipher.decrypt(item.content) ?: return null
+        return item.copy(
+            content = plaintext,
+            // Callers compare against SHA-256 of local clipboard text, so expose that locally;
+            // the server only ever sees the keyed hash.
+            contentHash = ClipClassifier.sha256Hex(plaintext),
+            contentType = ClipClassifier.classify(plaintext).name
+        )
+    }
 
     private fun validateRoomKey(roomKey: String): String {
         val clean = roomKey.trim().lowercase()
@@ -35,6 +54,7 @@ class ClipboardRepository(
     fun observeClips(roomKey: String): Flow<List<ClipboardItem>> = flow {
         val validKey = validateRoomKey(roomKey)
         val path = "syncRooms/$validKey/clips"
+        val cipher = requireCipher(validKey)
         emitAll(
             db.collection("syncRooms").document(validKey).collection("clips")
                 .snapshots()
@@ -42,7 +62,7 @@ class ClipboardRepository(
                     snapshot.toObjects(
                         ClipboardItem::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedWith(
+                    ).mapNotNull { decryptItem(it, cipher) }.sortedWith(
                         compareByDescending<ClipboardItem> { it.pinned }
                             .thenByDescending { it.updatedAt ?: it.createdAt ?: Timestamp(0, 0) }
                     )
@@ -96,12 +116,16 @@ class ClipboardRepository(
         var docPath = "syncRooms/$roomKey/clips"
         return try {
             val validKey = validateRoomKey(roomKey)
-            val normalized = content.take(100_000)
+            val cipher = requireCipher(validKey)
+            val normalized = ClipCipher.truncateUtf8(content)
             require(normalized.isNotBlank()) { "Clipboard content cannot be empty." }
             val cleanDeviceId = sourceDeviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128).ifBlank { "android_device" }
             val cleanDeviceName = sourceDeviceName.trim().take(100).ifBlank { "Android Device" }
-            val hash = ClipClassifier.sha256Hex(normalized)
-            val contentType = ClipClassifier.classify(normalized).name
+            // Only ciphertext and a keyed hash leave the device. The type is recomputed after
+            // decryption, so the server always sees TEXT rather than learning "this is an OTP".
+            val hash = cipher.contentHash(normalized)
+            val encrypted = cipher.encrypt(normalized)
+            val contentType = ClipContentType.TEXT.name
 
             val clipsRef = db.collection("syncRooms").document(validKey).collection("clips")
             val existingQuery = clipsRef.whereEqualTo("contentHash", hash).limit(1).get().await()
@@ -111,7 +135,7 @@ class ClipboardRepository(
                 docPath = existingDoc.reference.path
                 existingDoc.reference.update(
                     mapOf(
-                        "content" to normalized,
+                        "content" to encrypted,
                         "contentHash" to hash,
                         "contentType" to contentType,
                         "sourceDeviceId" to cleanDeviceId,
@@ -126,7 +150,7 @@ class ClipboardRepository(
                 docRef.set(
                     mapOf(
                         "roomKey" to validKey,
-                        "content" to normalized,
+                        "content" to encrypted,
                         "contentHash" to hash,
                         "contentType" to contentType,
                         "sourceDeviceId" to cleanDeviceId,

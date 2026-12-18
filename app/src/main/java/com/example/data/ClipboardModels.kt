@@ -93,6 +93,10 @@ object PairingCodeHelper {
         }
     }
 
+    /**
+     * Legacy (pre-encryption) room key: a fast SHA-256 of the code. New rooms use
+     * [RoomCrypto.deriveFromCode]; this remains for reference and the rules tests.
+     */
     fun toRoomKey(normalizedCode: String): String {
         return ClipClassifier.sha256Hex("clipbridge_pair_v1:$normalizedCode")
     }
