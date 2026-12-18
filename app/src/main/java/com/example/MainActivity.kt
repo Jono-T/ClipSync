@@ -159,9 +159,10 @@ fun ClipBridgeMainShell(
                 }
                 val databaseId = app.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(databaseId)
+                val preferences = DevicePreferences(app)
                 MainViewModel(
-                    repository = ClipboardRepository(db),
-                    preferences = DevicePreferences(app),
+                    repository = ClipboardRepository(db, preferences::cipherForRoom),
+                    preferences = preferences,
                     roomKey = roomKey
                 )
             }
