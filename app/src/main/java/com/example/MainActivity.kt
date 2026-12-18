@@ -1,0 +1,385 @@
+package com.example
+
+import android.content.pm.PackageManager
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AdminPanelSettings
+import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import com.example.data.ClipboardRepository
+import com.example.data.DevicePreferences
+import com.example.data.LocalSyncConfig
+import com.example.sync.ClipboardSyncService
+import com.example.sync.ShizukuBridge
+import com.example.ui.BridgeSetupScreen
+import com.example.ui.ClipboardScreen
+import com.example.ui.DevicesScreen
+import com.example.ui.MainViewModel
+import com.example.ui.PairingScreen
+import com.example.ui.theme.ClipBridgeTheme
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import rikka.shizuku.Shizuku
+
+private const val ROUTE_CLIPBOARD = "clipboard"
+private const val ROUTE_DEVICES = "devices"
+private const val ROUTE_BRIDGE = "bridge"
+
+private data class NavTab(
+    val route: String,
+    val labelRes: Int,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+)
+
+private val navTabs = listOf(
+    NavTab(ROUTE_CLIPBOARD, R.string.nav_clipboard, Icons.Rounded.ContentPaste, Icons.Outlined.ContentPaste),
+    NavTab(ROUTE_DEVICES, R.string.nav_devices, Icons.Rounded.Link, Icons.Outlined.Link),
+    NavTab(ROUTE_BRIDGE, R.string.nav_bridge, Icons.Rounded.AdminPanelSettings, Icons.Outlined.AdminPanelSettings)
+)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            ClipBridgeTheme {
+                AppContent()
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ClipboardSyncService.isRunning.value) {
+            ClipboardSyncService.syncNow(applicationContext)
+        }
+    }
+}
+
+@Composable
+fun AppContent() {
+    val context = LocalContext.current
+    val preferences = remember(context) { DevicePreferences(context.applicationContext) }
+    val config by preferences.configFlow.collectAsStateWithLifecycle(
+        initialValue = LocalSyncConfig(loaded = false)
+    )
+
+    when {
+        !config.loaded -> {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+        config.roomKey.isBlank() -> {
+            PairingScreen(preferences = preferences)
+        }
+        else -> {
+            key(config.roomKey) {
+                ClipBridgeMainShell(roomKey = config.roomKey)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ClipBridgeMainShell(
+    roomKey: String
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val navController = rememberNavController()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val viewModel: MainViewModel = viewModel(
+        key = roomKey,
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) {
+                    "APPLICATION_KEY missing from CreationExtras"
+                }
+                val databaseId = app.getString(R.string.firestore_database_id)
+                val db = FirebaseFirestore.getInstance(databaseId)
+                MainViewModel(
+                    repository = ClipboardRepository(db),
+                    preferences = DevicePreferences(app),
+                    roomKey = roomKey
+                )
+            }
+        }
+    )
+
+    val clipsState by viewModel.filteredClipsState.collectAsStateWithLifecycle()
+    val devicesState by viewModel.devicesState.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val activeFilter by viewModel.activeFilter.collectAsStateWithLifecycle()
+    val localConfig by viewModel.localConfig.collectAsStateWithLifecycle()
+    val localClipboardPreview by viewModel.localClipboardPreview.collectAsStateWithLifecycle()
+    val bridgeState by viewModel.bridgeState.collectAsStateWithLifecycle()
+    val serviceRunning by ClipboardSyncService.isRunning.collectAsStateWithLifecycle()
+    val lastSyncEvent by ClipboardSyncService.lastEventText.collectAsStateWithLifecycle()
+
+    LaunchedEffect(roomKey) {
+        viewModel.initialize(context)
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.snackbarMessages.collectLatest { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshBridgeState(context)
+                viewModel.refreshLocalClipboardPreview(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(context) {
+        val binderListener = Shizuku.OnBinderReceivedListener {
+            viewModel.refreshBridgeState(context)
+        }
+        val permListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode == ShizukuBridge.SHIZUKU_PERMISSION_REQUEST_CODE) {
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    viewModel.activateViaShizuku(context)
+                } else {
+                    viewModel.refreshBridgeState(context, "Shizuku permission denied")
+                }
+            }
+        }
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(binderListener)
+            Shizuku.addRequestPermissionResultListener(permListener)
+        }
+        onDispose {
+            runCatching {
+                Shizuku.removeBinderReceivedListener(binderListener)
+                Shizuku.removeRequestPermissionResultListener(permListener)
+            }
+        }
+    }
+
+    val navBackStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry?.destination?.route ?: ROUTE_CLIPBOARD
+
+    val navigateToTab: (String) -> Unit = { route ->
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = when (currentRoute) {
+                                ROUTE_DEVICES -> "Pair Devices"
+                                ROUTE_BRIDGE -> "Shizuku & Sync"
+                                else -> stringResource(R.string.app_name)
+                            },
+                            style = MaterialTheme.typography.titleLarge
+                        )
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background
+                    )
+                )
+            },
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar {
+                        navTabs.forEach { tab ->
+                            val selected = currentRoute == tab.route
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { navigateToTab(tab.route) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = stringResource(tab.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(tab.labelRes)) },
+                                modifier = Modifier.testTag("nav_${tab.route}")
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useRail) {
+                    NavigationRail {
+                        navTabs.forEach { tab ->
+                            val selected = currentRoute == tab.route
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { navigateToTab(tab.route) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        contentDescription = stringResource(tab.labelRes)
+                                    )
+                                },
+                                label = { Text(stringResource(tab.labelRes)) },
+                                modifier = Modifier.testTag("nav_rail_${tab.route}")
+                            )
+                        }
+                    }
+                }
+
+                NavHost(
+                    navController = navController,
+                    startDestination = ROUTE_CLIPBOARD,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    composable(ROUTE_CLIPBOARD) {
+                        ClipboardScreen(
+                            clipsState = clipsState,
+                            searchQuery = searchQuery,
+                            activeFilter = activeFilter,
+                            localConfig = localConfig,
+                            localClipboardPreview = localClipboardPreview,
+                            bridgeState = bridgeState,
+                            lastSyncEvent = lastSyncEvent,
+                            serviceRunning = serviceRunning,
+                            onSearchChange = viewModel::updateSearchQuery,
+                            onFilterChange = viewModel::updateFilter,
+                            onPushLocalClipboard = { viewModel.pushLocalClipboard(context) },
+                            onAddManualClip = viewModel::pushClipText,
+                            onCopyClip = { clip ->
+                                viewModel.copyToLocalClipboard(context, clip.content, "Copied from ${clip.sourceDeviceName}")
+                            },
+                            onCopyPairingCode = {
+                                viewModel.copyToLocalClipboard(context, localConfig.pairingCode, "Pairing code copied")
+                            },
+                            onTogglePin = viewModel::togglePin,
+                            onDeleteClip = { clip -> viewModel.deleteClip(clip.id) },
+                            onClearUnpinned = viewModel::clearUnpinnedClips,
+                            onToggleService = { enabled ->
+                                viewModel.setAutoSyncEnabled(context, enabled)
+                            },
+                            onOpenPairTab = { navigateToTab(ROUTE_DEVICES) },
+                            onOpenBridgeTab = { navigateToTab(ROUTE_BRIDGE) }
+                        )
+                    }
+                    composable(ROUTE_DEVICES) {
+                        DevicesScreen(
+                            devicesState = devicesState,
+                            localConfig = localConfig,
+                            onRenameLocalDevice = { newName ->
+                                viewModel.updateDeviceName(context, newName)
+                            },
+                            onRemoveDevice = viewModel::deleteDevice,
+                            onCopyPairingCode = { text, msg ->
+                                viewModel.copyToLocalClipboard(context, text, msg)
+                            },
+                            onCreateNewCode = viewModel::createNewPairingRoom,
+                            onJoinWithCode = { code, onError ->
+                                viewModel.joinPairingRoom(code, onError)
+                            }
+                        )
+                    }
+                    composable(ROUTE_BRIDGE) {
+                        BridgeSetupScreen(
+                            bridgeState = bridgeState,
+                            localConfig = localConfig,
+                            onActivateShizuku = { viewModel.activateViaShizuku(context) },
+                            onTestShizukuRead = { viewModel.testShizukuRead(context) },
+                            onRefreshDiagnostics = { viewModel.refreshBridgeState(context, "Status refreshed") },
+                            onCopyCommand = { cmd, msg ->
+                                viewModel.copyToLocalClipboard(context, cmd, msg)
+                            },
+                            onToggleAutoSync = { enabled ->
+                                viewModel.setAutoSyncEnabled(context, enabled)
+                            },
+                            onToggleAutoCopyIncoming = viewModel::setAutoCopyIncoming,
+                            onLeavePairingRoom = {
+                                scope.launch {
+                                    viewModel.leavePairingRoom(context)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

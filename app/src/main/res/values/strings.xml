@@ -1,0 +1,18 @@
+<resources>
+    <string name="app_name">ClipBridge</string>
+    <string name="app_tagline">Instant Android-to-Android clipboard sync</string>
+    <string name="nav_clipboard">Clipboard</string>
+    <string name="nav_devices">Pair</string>
+    <string name="nav_bridge">Shizuku</string>
+    <string name="sync_service_channel_name">Clipboard Sync Service</string>
+    <string name="sync_service_channel_desc">Keeps your clipboard synchronized across paired Android devices.</string>
+    <string name="sync_service_notification_title">ClipBridge Active</string>
+    <string name="sync_service_notification_text">Syncing clipboard across paired Androids</string>
+    <string name="sync_service_stop_action">Pause Sync</string>
+    <string name="sync_service_pull_action">Sync Now</string>
+    <string name="search_clips_hint">Search copied snippets, URLs, codes...</string>
+    <string name="add_clip_title">New Clip</string>
+    <string name="empty_clips_title">Ready to Sync</string>
+    <string name="empty_clips_subtitle">Copy anything on this phone or any paired Android device and it will appear here automatically.</string>
+    <string name="shizuku_section_title">Background Access (Shizuku &amp; ADB)</string>
+</resources>

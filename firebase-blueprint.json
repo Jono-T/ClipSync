@@ -1,0 +1,128 @@
+{
+  "entities": {
+    "ClipboardItem": {
+      "title": "ClipboardItem",
+      "description": "A synchronized clipboard entry shared between paired Android devices.",
+      "type": "object",
+      "properties": {
+        "roomKey": {
+          "type": "string",
+          "description": "SHA-256 hash key derived from the shared pairing code."
+        },
+        "content": {
+          "type": "string",
+          "description": "Copied text content."
+        },
+        "contentHash": {
+          "type": "string",
+          "description": "SHA-256 hex digest of content for deduplication."
+        },
+        "contentType": {
+          "type": "string",
+          "enum": ["TEXT", "URL", "CODE", "OTP", "EMAIL"],
+          "description": "Classified clipboard snippet category."
+        },
+        "sourceDeviceId": {
+          "type": "string",
+          "description": "Identifier of the Android device that created the clip."
+        },
+        "sourceDeviceName": {
+          "type": "string",
+          "description": "Human-readable name of the source Android device."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the clip is pinned to the top."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp (submitted via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp (submitted via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "roomKey",
+        "content",
+        "contentHash",
+        "contentType",
+        "sourceDeviceId",
+        "sourceDeviceName",
+        "pinned",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SyncDevice": {
+      "title": "SyncDevice",
+      "description": "An Android device joined to the pairing room.",
+      "type": "object",
+      "properties": {
+        "roomKey": {
+          "type": "string",
+          "description": "SHA-256 hash key derived from the shared pairing code."
+        },
+        "deviceName": {
+          "type": "string",
+          "description": "Display name of the Android device."
+        },
+        "syncEnabled": {
+          "type": "boolean",
+          "description": "Whether background sync is currently active on this device."
+        },
+        "backgroundMode": {
+          "type": "string",
+          "enum": ["STANDARD", "SHIZUKU", "ADB"],
+          "description": "Privilege mode used for background clipboard monitoring."
+        },
+        "appVersion": {
+          "type": "string",
+          "description": "Client application version."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last heartbeat timestamp (submitted via FieldValue.serverTimestamp())."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Registration timestamp (submitted via FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp (submitted via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "roomKey",
+        "deviceName",
+        "syncEnabled",
+        "backgroundMode",
+        "appVersion",
+        "lastSeenAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/syncRooms/{roomKey}/clips/{clipId}": {
+      "schema": {
+        "$ref": "#/entities/ClipboardItem"
+      },
+      "description": "Pairing-code-scoped synchronized clipboard history."
+    },
+    "/syncRooms/{roomKey}/devices/{deviceId}": {
+      "schema": {
+        "$ref": "#/entities/SyncDevice"
+      },
+      "description": "Android devices paired via the room's pairing code."
+    }
+  }
+}

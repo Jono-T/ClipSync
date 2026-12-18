@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything (including listing /syncRooms)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomKey(roomKey) {
+      return roomKey is string && roomKey.size() == 64 && roomKey.matches('^[a-f0-9]{64}$');
+    }
+
+    function isValidContentType(value) {
+      return value in ['TEXT', 'URL', 'CODE', 'OTP', 'EMAIL'];
+    }
+
+    function isValidBackgroundMode(value) {
+      return value in ['STANDARD', 'SHIZUKU', 'ADB'];
+    }
+
+    function isValidClip(data, roomKey) {
+      return data.roomKey is string &&
+             data.roomKey == roomKey &&
+             data.content is string &&
+             data.content.size() >= 1 &&
+             data.content.size() <= 100000 &&
+             data.contentHash is string &&
+             data.contentHash.size() >= 1 &&
+             data.contentHash.size() <= 128 &&
+             isValidContentType(data.contentType) &&
+             data.sourceDeviceId is string &&
+             data.sourceDeviceId.size() >= 1 &&
+             data.sourceDeviceId.size() <= 128 &&
+             data.sourceDeviceName is string &&
+             data.sourceDeviceName.size() >= 1 &&
+             data.sourceDeviceName.size() <= 100 &&
+             data.pinned is bool &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    function isValidDevice(data, roomKey) {
+      return data.roomKey is string &&
+             data.roomKey == roomKey &&
+             data.deviceName is string &&
+             data.deviceName.size() >= 1 &&
+             data.deviceName.size() <= 100 &&
+             data.syncEnabled is bool &&
+             isValidBackgroundMode(data.backgroundMode) &&
+             data.appVersion is string &&
+             data.appVersion.size() >= 1 &&
+             data.appVersion.size() <= 32 &&
+             data.lastSeenAt is timestamp &&
+             data.lastSeenAt <= request.time &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    match /syncRooms/{roomKey}/clips/{clipId} {
+      allow get: if isValidRoomKey(roomKey) && isValidId(clipId);
+      allow list: if isValidRoomKey(roomKey);
+
+      allow create: if isValidRoomKey(roomKey) &&
+                       isValidId(clipId) &&
+                       incoming().keys().hasAll([
+                         'roomKey', 'content', 'contentHash', 'contentType',
+                         'sourceDeviceId', 'sourceDeviceName', 'pinned',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'roomKey', 'content', 'contentHash', 'contentType',
+                         'sourceDeviceId', 'sourceDeviceName', 'pinned',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidClip(incoming(), roomKey);
+
+      allow update: if isValidRoomKey(roomKey) &&
+                       isValidId(clipId) &&
+                       isValidClip(incoming(), roomKey) &&
+                       incoming().roomKey == existing().roomKey &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'content', 'contentHash', 'contentType',
+                           'sourceDeviceId', 'sourceDeviceName', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isValidRoomKey(roomKey) && isValidId(clipId);
+    }
+
+    match /syncRooms/{roomKey}/devices/{deviceId} {
+      allow get: if isValidRoomKey(roomKey) && isValidId(deviceId);
+      allow list: if isValidRoomKey(roomKey);
+
+      allow create: if isValidRoomKey(roomKey) &&
+                       isValidId(deviceId) &&
+                       incoming().keys().hasAll([
+                         'roomKey', 'deviceName', 'syncEnabled',
+                         'backgroundMode', 'appVersion', 'lastSeenAt',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'roomKey', 'deviceName', 'syncEnabled',
+                         'backgroundMode', 'appVersion', 'lastSeenAt',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidDevice(incoming(), roomKey);
+
+      allow update: if isValidRoomKey(roomKey) &&
+                       isValidId(deviceId) &&
+                       isValidDevice(incoming(), roomKey) &&
+                       incoming().roomKey == existing().roomKey &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'deviceName', 'syncEnabled', 'backgroundMode',
+                         'appVersion', 'lastSeenAt', 'updatedAt'
+                       ]);
+
+      allow delete: if isValidRoomKey(roomKey) && isValidId(deviceId);
+    }
+  }
+}

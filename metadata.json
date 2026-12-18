@@ -1,0 +1,6 @@
+{
+  "name": "ClipBridge",
+  "description": "Lightweight Android-to-Android clipboard sync via pairing codes and background Shizuku/ADB support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
