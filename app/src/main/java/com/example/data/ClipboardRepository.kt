@@ -209,6 +209,27 @@ class ClipboardRepository(
         }
     }
 
+    suspend fun deleteClips(roomKey: String, clipIds: List<String>): Result<Int> {
+        var path = "syncRooms/$roomKey/clips"
+        return try {
+            val validKey = validateRoomKey(roomKey)
+            val clipsRef = db.collection("syncRooms").document(validKey).collection("clips")
+            path = clipsRef.path
+            val ids = clipIds.filter { it.isNotBlank() }.distinct()
+            ids.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { batch.delete(clipsRef.document(it)) }
+                batch.commit().await()
+            }
+            Result.success(ids.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun upsertDevice(
         roomKey: String,
         deviceId: String,

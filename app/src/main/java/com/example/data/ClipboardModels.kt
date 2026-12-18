@@ -125,3 +125,18 @@ object ClipClassifier {
         return digest.joinToString("") { "%02x".format(it) }
     }
 }
+
+object ClipHistoryPolicy {
+    /**
+     * Returns the ids of the unpinned clips that fall outside the newest [maxUnpinned], ordered
+     * by last update. Pinned clips are never returned.
+     */
+    fun overflowIds(clips: List<ClipboardItem>, maxUnpinned: Int): List<String> {
+        val unpinned = clips.filter { !it.pinned && it.id.isNotBlank() }
+        if (unpinned.size <= maxUnpinned) return emptyList()
+        return unpinned
+            .sortedByDescending { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
+            .drop(maxUnpinned.coerceAtLeast(0))
+            .map { it.id }
+    }
+}

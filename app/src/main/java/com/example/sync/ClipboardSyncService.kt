@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.ClipClassifier
+import com.example.data.ClipHistoryPolicy
 import com.example.data.ClipboardItem
 import com.example.data.ClipboardRepository
 import com.example.data.DevicePreferences
@@ -84,6 +85,11 @@ class ClipboardSyncService : Service() {
             }
             ACTION_SYNC_NOW -> {
                 handleLocalClipboardChange(forcePush = true)
+            }
+            ACTION_CAPTURE -> {
+                // Opportunistic read (e.g. when the app gains focus): respect dedupe so an
+                // unchanged clipboard is not re-pushed over newer clips from other devices.
+                handleLocalClipboardChange(forcePush = false)
             }
         }
 
@@ -219,16 +225,20 @@ class ClipboardSyncService : Service() {
                             repository.observeClips(roomKey).collectLatest { clips ->
                                 val latest = clips
                                     .maxByOrNull { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
-                                    ?: return@collectLatest
-                                val config = preferences.getSnapshot()
                                 if (!initialSnapshotProcessed) {
+                                    // Mark the first snapshot as seen even when the room is empty,
+                                    // otherwise the first clip ever sent to a new room is skipped.
                                     initialSnapshotProcessed = true
-                                    if (latest.contentHash.isNotBlank()) {
+                                    if (latest != null && latest.contentHash.isNotBlank()) {
                                         lastIncomingHash = latest.contentHash
                                     }
+                                    pruneHistoryIfNeeded(roomKey, clips)
                                     return@collectLatest
                                 }
+                                if (latest == null) return@collectLatest
+                                val config = preferences.getSnapshot()
                                 applyRemoteClipIfNeeded(latest, config.deviceId, config.autoCopyIncoming)
+                                pruneHistoryIfNeeded(roomKey, clips)
                             }
                         } catch (e: CancellationException) {
                             throw e
@@ -238,6 +248,18 @@ class ClipboardSyncService : Service() {
                         delay(5000L)
                     }
                 }
+        }
+    }
+
+    /**
+     * Keeps the room bounded: every unique copy creates a document, so without pruning the
+     * history (and every snapshot the observers download) grows forever. Pinned clips are kept.
+     */
+    private suspend fun pruneHistoryIfNeeded(roomKey: String, clips: List<ClipboardItem>) {
+        val overflow = ClipHistoryPolicy.overflowIds(clips, MAX_UNPINNED_CLIPS)
+        if (overflow.isEmpty()) return
+        repository.deleteClips(roomKey, overflow).onFailure {
+            Log.w(TAG, "Failed to prune ${overflow.size} old clips", it)
         }
     }
 
@@ -364,6 +386,8 @@ class ClipboardSyncService : Service() {
         const val ACTION_START = "com.example.sync.ACTION_START"
         const val ACTION_STOP = "com.example.sync.ACTION_STOP"
         const val ACTION_SYNC_NOW = "com.example.sync.ACTION_SYNC_NOW"
+        const val ACTION_CAPTURE = "com.example.sync.ACTION_CAPTURE"
+        private const val MAX_UNPINNED_CLIPS = 200
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
@@ -388,6 +412,16 @@ class ClipboardSyncService : Service() {
             }
             runCatching {
                 context.startService(intent)
+            }
+        }
+
+        /** Reads the clipboard and pushes it only if it changed since the last sync. */
+        fun captureIfChanged(context: Context) {
+            val intent = Intent(context, ClipboardSyncService::class.java).apply {
+                action = ACTION_CAPTURE
+            }
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
             }
         }
 
