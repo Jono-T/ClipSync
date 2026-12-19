@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.content.Intent
+import android.widget.Toast
 import android.text.format.DateUtils
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -54,6 +56,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.LocalSyncConfig
+import com.example.data.PairingLink
 import com.example.data.SyncDevice
 import com.example.ui.theme.MonoFontFamily
 
@@ -160,7 +163,7 @@ fun DevicesScreen(
                                             type = "text/plain"
                                             putExtra(
                                                 Intent.EXTRA_TEXT,
-                                                "Join my ClipBridge clipboard sync with pairing code: ${localConfig.pairingCode}"
+                                                "Join my ClipBridge clipboard sync with pairing code ${localConfig.pairingCode}, or open this link on your phone: ${PairingLink.build(localConfig.pairingCode)}"
                                             )
                                         }
                                         context.startActivity(Intent.createChooser(shareIntent, "Share pairing code"))
@@ -174,6 +177,40 @@ fun DevicesScreen(
                                 }
                             }
                         }
+                    }
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        PairingQrCode(pairingCode = localConfig.pairingCode)
+                        Text(
+                            text = "Scan with ClipBridge on another phone, or open the web companion and enter the code.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            scanPairingQr(
+                                context,
+                                onCode = { code ->
+                                    onJoinWithCode(code) { error ->
+                                        Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onError = { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("scan_pairing_qr_button")
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Scan QR Code")
                     }
 
                     Row(

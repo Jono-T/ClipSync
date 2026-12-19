@@ -31,4 +31,18 @@ class ClipHistoryPolicyTest {
         )
         assertEquals(listOf("older", "oldest"), ClipHistoryPolicy.overflowIds(clips, 2))
     }
+
+    @Test
+    fun `keeps fewer unpinned images than text clips`() {
+        fun image(id: String, seconds: Long, pinned: Boolean = false) =
+            clip(id, seconds, pinned).copy(imageBytes = byteArrayOf(1))
+        val clips = listOf(
+            image("img-pinned", 1, pinned = true),
+            image("img-old", 2),
+            clip("text-old", 3),
+            image("img-new", 4),
+            clip("text-new", 5)
+        )
+        assertEquals(listOf("img-old"), ClipHistoryPolicy.overflowIds(clips, maxUnpinned = 10, maxUnpinnedImages = 1))
+    }
 }

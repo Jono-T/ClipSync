@@ -31,6 +31,7 @@ data class LocalSyncConfig(
     val roomKey: String = "",
     val autoSyncEnabled: Boolean = true,
     val autoCopyIncoming: Boolean = true,
+    val notifyIncoming: Boolean = true,
     val lastSyncedHash: String = "",
     val loaded: Boolean = false
 )
@@ -45,6 +46,7 @@ class DevicePreferences(context: Context) {
         val ROOM_KEY = stringPreferencesKey("room_key")
         val AUTO_SYNC_ENABLED = booleanPreferencesKey("auto_sync_enabled")
         val AUTO_COPY_INCOMING = booleanPreferencesKey("auto_copy_incoming")
+        val NOTIFY_INCOMING = booleanPreferencesKey("notify_incoming")
         val LAST_SYNCED_HASH = stringPreferencesKey("last_synced_hash")
         val ROOM_SECRET = stringPreferencesKey("room_secret_v2")
     }
@@ -59,6 +61,7 @@ class DevicePreferences(context: Context) {
                 roomKey = prefs[Keys.ROOM_KEY] ?: "",
                 autoSyncEnabled = prefs[Keys.AUTO_SYNC_ENABLED] ?: true,
                 autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
+                notifyIncoming = prefs[Keys.NOTIFY_INCOMING] ?: true,
                 lastSyncedHash = prefs[Keys.LAST_SYNCED_HASH] ?: "",
                 loaded = true
             )
@@ -88,6 +91,7 @@ class DevicePreferences(context: Context) {
             roomKey = prefs[Keys.ROOM_KEY] ?: "",
             autoSyncEnabled = prefs[Keys.AUTO_SYNC_ENABLED] ?: true,
             autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
+            notifyIncoming = prefs[Keys.NOTIFY_INCOMING] ?: true,
             lastSyncedHash = prefs[Keys.LAST_SYNCED_HASH] ?: "",
             loaded = true
         )
@@ -206,6 +210,10 @@ class DevicePreferences(context: Context) {
 
     suspend fun setAutoCopyIncoming(enabled: Boolean) {
         appContext.clipBridgeDataStore.edit { it[Keys.AUTO_COPY_INCOMING] = enabled }
+    }
+
+    suspend fun setNotifyIncoming(enabled: Boolean) {
+        appContext.clipBridgeDataStore.edit { it[Keys.NOTIFY_INCOMING] = enabled }
     }
 
     suspend fun setLastSyncedHash(hash: String) {

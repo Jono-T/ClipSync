@@ -4,8 +4,10 @@ import android.app.AppOpsManager
 import android.content.ClipData
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
@@ -36,6 +38,7 @@ object ShizukuBridge {
     private const val TAG = "ShizukuBridge"
     private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
     const val SHIZUKU_PERMISSION_REQUEST_CODE = 4091
+    private const val CLIP_LISTENER_DESCRIPTOR = "android.content.IOnPrimaryClipChangedListener"
 
     @Volatile
     var lastReadError: String? = null
@@ -220,6 +223,14 @@ object ShizukuBridge {
      * bypassing Android 10+ background focus restrictions even when ClipBridge is closed.
      */
     fun readClipboardViaShizuku(context: Context): String? {
+        val clipData = readClipDataViaShizuku() ?: return null
+        // Image clips hold a content:// URI; coerceToText would turn that into the URI string.
+        if (ClipContentReader.imageUriOf(clipData) != null) return null
+        return clipData.getItemAt(0).coerceToText(context)?.toString()?.takeIf { it.isNotBlank() }
+    }
+
+    /** The raw primary clip, read through Shizuku's privileged IClipboard binder. */
+    fun readClipDataViaShizuku(): ClipData? {
         if (!isShizukuRunning() || !hasShizukuPermission()) {
             lastReadError = null
             return null
@@ -243,7 +254,7 @@ object ShizukuBridge {
                         val clipData = method.invoke(service, *args) as? ClipData
                         lastReadError = null
                         if (clipData == null || clipData.itemCount <= 0) return null
-                        return clipData.getItemAt(0).coerceToText(context)?.toString()?.takeIf { it.isNotBlank() }
+                        return clipData
                     } catch (e: Throwable) {
                         lastThrowable = (e as? InvocationTargetException)?.targetException ?: e
                     }
@@ -294,11 +305,98 @@ object ShizukuBridge {
         }
     }
 
+    /**
+     * Receives IOnPrimaryClipChangedListener callbacks from the system clipboard. It is a plain
+     * Binder that answers the AIDL transaction itself, so no hidden framework class has to be
+     * subclassed. The interface is `oneway void dispatchPrimaryClipChanged()`, transaction 1.
+     */
+    private class ClipChangedBinder(private val onChange: () -> Unit) : Binder() {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            return when (code) {
+                IBinder.FIRST_CALL_TRANSACTION -> {
+                    runCatching { onChange() }.onFailure { Log.w(TAG, "Clip change callback failed", it) }
+                    true
+                }
+                IBinder.INTERFACE_TRANSACTION -> {
+                    reply?.writeString(CLIP_LISTENER_DESCRIPTOR)
+                    true
+                }
+                else -> super.onTransact(code, data, reply, flags)
+            }
+        }
+    }
+
+    /** A registered Shizuku clipboard listener; pass it to [unregisterClipChangedListener]. */
+    class ClipListenerHandle internal constructor(internal val listener: Any)
+
+    /**
+     * Asks the system clipboard (as the Shizuku shell user) to call [onChange] whenever the
+     * primary clip changes, so the app no longer has to read the clipboard every second.
+     * Returns null when the platform doesn't allow it; callers should fall back to polling.
+     * [onChange] runs on a binder thread.
+     */
+    fun registerClipChangedListener(onChange: () -> Unit): ClipListenerHandle? {
+        if (!isShizukuRunning() || !hasShizukuPermission()) return null
+        return try {
+            val service = getIClipboardService() ?: return null
+            val listenerType = Class.forName(CLIP_LISTENER_DESCRIPTOR)
+            val listener = Class.forName("$CLIP_LISTENER_DESCRIPTOR\$Stub")
+                .getMethod("asInterface", IBinder::class.java)
+                .invoke(null, ClipChangedBinder(onChange)) ?: return null
+            if (invokeListenerMethod(service, "addPrimaryClipChangedListener", listenerType, listener)) {
+                ClipListenerHandle(listener)
+            } else {
+                null
+            }
+        } catch (e: Throwable) {
+            val cause = (e as? InvocationTargetException)?.targetException ?: e
+            Log.w(TAG, "Shizuku clip listener unavailable: ${cause.javaClass.simpleName}: ${cause.message}")
+            null
+        }
+    }
+
+    fun unregisterClipChangedListener(handle: ClipListenerHandle) {
+        runCatching {
+            val service = getIClipboardService() ?: return
+            val listenerType = Class.forName(CLIP_LISTENER_DESCRIPTOR)
+            invokeListenerMethod(service, "removePrimaryClipChangedListener", listenerType, handle.listener)
+        }.onFailure { Log.w(TAG, "Failed to remove Shizuku clip listener", it) }
+    }
+
+    private fun invokeListenerMethod(
+        service: Any,
+        methodName: String,
+        listenerType: Class<*>,
+        listener: Any
+    ): Boolean {
+        val primaryPkg = if (Shizuku.getUid() == 0) "android" else "com.android.shell"
+        val fallbackPkg = if (primaryPkg == "android") "com.android.shell" else null
+        val userId = currentUserId()
+        for (method in findClipboardMethods(service, methodName)) {
+            if (method.parameterTypes.none { it == listenerType }) continue
+            for (callingPkg in listOfNotNull(primaryPkg, fallbackPkg)) {
+                try {
+                    val args = buildClipboardArgs(
+                        method.parameterTypes, callingPkg, userId, clipData = null,
+                        listenerType = listenerType, listener = listener
+                    )
+                    method.invoke(service, *args)
+                    return true
+                } catch (_: Throwable) {
+                    // Try the next overload/package.
+                }
+            }
+        }
+        return false
+    }
+
     private fun buildClipboardArgs(
         paramTypes: Array<Class<*>>,
         callingPkg: String,
         userId: Int,
-        clipData: ClipData?
+        clipData: ClipData?,
+        listenerType: Class<*>? = null,
+        listener: Any? = null
     ): Array<Any?> {
         val args = arrayOfNulls<Any?>(paramTypes.size)
         var stringIdx = 0
@@ -307,6 +405,7 @@ object ShizukuBridge {
             val type = paramTypes[i]
             when {
                 type == ClipData::class.java -> args[i] = clipData
+                listenerType != null && type == listenerType -> args[i] = listener
                 type == String::class.java -> {
                     args[i] = if (stringIdx == 0) callingPkg else null
                     stringIdx++

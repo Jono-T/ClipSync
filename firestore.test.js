@@ -191,3 +191,43 @@ test("Paired Android devices can register, update, and remove devices in the pai
     db.collection(`syncRooms/${ROOM_KEY_A}/devices`).doc("android_dev_1").delete()
   );
 });
+
+test("Encrypted image clips up to the size limit are accepted, larger ones rejected", async () => {
+  const db = testEnv.unauthenticatedContext().firestore();
+  const created = new Date(Date.now() - 5000);
+  const clip = (content) => ({
+    roomKey: ROOM_KEY_A,
+    content,
+    contentHash: "imagehash",
+    contentType: "TEXT",
+    sourceDeviceId: "android_dev_1",
+    sourceDeviceName: "Pixel 9",
+    pinned: false,
+    createdAt: created,
+    updatedAt: created,
+  });
+
+  await assertSucceeds(
+    db.collection(`syncRooms/${ROOM_KEY_A}/clips`).doc("image_ok").set(clip("e2b:" + "A".repeat(949000)))
+  );
+  await assertFails(
+    db.collection(`syncRooms/${ROOM_KEY_A}/clips`).doc("image_too_big").set(clip("e2b:" + "A".repeat(950001)))
+  );
+});
+
+test("The web companion can register as a WEB device", async () => {
+  const db = testEnv.unauthenticatedContext().firestore();
+  const now = new Date(Date.now() - 4000);
+  await assertSucceeds(
+    db.collection(`syncRooms/${ROOM_KEY_A}/devices`).doc("web_0123456789abcdef").set({
+      roomKey: ROOM_KEY_A,
+      deviceName: "Chrome on Windows",
+      syncEnabled: true,
+      backgroundMode: "WEB",
+      appVersion: "web-1",
+      lastSeenAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});

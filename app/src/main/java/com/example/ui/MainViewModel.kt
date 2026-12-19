@@ -2,6 +2,10 @@ package com.example.ui
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import com.example.data.ImageClipCodec
+import com.example.sync.SharedImageStore
+import kotlinx.coroutines.withContext
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,7 +17,9 @@ import com.example.data.DevicePreferences
 import com.example.data.LocalSyncConfig
 import com.example.data.SyncDevice
 import com.example.sync.BridgeDiagnosticState
+import com.example.sync.ClipContentReader
 import com.example.sync.ClipboardSyncService
+import com.example.sync.LocalClip
 import com.example.sync.ShizukuBridge
 import com.example.sync.newClipData
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -42,7 +48,8 @@ enum class ClipFilter(val label: String) {
     PINNED("Pinned"),
     URL("Links"),
     CODE("Code"),
-    OTP("OTP")
+    OTP("OTP"),
+    IMAGES("Images")
 }
 
 class MainViewModel(
@@ -107,6 +114,7 @@ class MainViewModel(
                         ClipFilter.URL -> item.parsedType == ClipContentType.URL
                         ClipFilter.CODE -> item.parsedType == ClipContentType.CODE
                         ClipFilter.OTP -> item.parsedType == ClipContentType.OTP
+                        ClipFilter.IMAGES -> item.isImage
                     }
                     val matchesQuery = q.isEmpty() ||
                         item.content.lowercase().contains(q) ||
@@ -175,12 +183,22 @@ class MainViewModel(
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val preview = runCatching {
             if (!cm.hasPrimaryClip()) ""
-            else cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+            else when (val clip = ClipContentReader.read(context, cm.primaryClip)) {
+                is LocalClip.Text -> clip.text
+                is LocalClip.Image -> IMAGE_PREVIEW
+                null -> ""
+            }
         }.getOrDefault("")
         _localClipboardPreview.value = preview
     }
 
     fun pushLocalClipboard(context: Context) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val local = runCatching { ClipContentReader.read(context, cm.primaryClip) }.getOrNull()
+        if (local is LocalClip.Image) {
+            pushImage(context, local.uri)
+            return
+        }
         refreshLocalClipboardPreview(context)
         val text = _localClipboardPreview.value
         if (text.isBlank()) {
@@ -213,6 +231,37 @@ class MainViewModel(
                 )
             }
         }
+    }
+
+    fun pushImage(context: Context, uri: Uri) {
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            _snackbarMessages.emit("Sending image…")
+            val bytes = withContext(Dispatchers.IO) { ImageClipCodec.encodeForSync(appContext, uri) }
+            if (bytes == null) {
+                _snackbarMessages.emit("Couldn't read that image")
+                return@launch
+            }
+            val config = preferences.getSnapshot()
+            val result = repository.pushImage(roomKey, bytes, config.deviceId, config.deviceName)
+            _snackbarMessages.emit(
+                if (result.isSuccess) "Image synced to paired devices"
+                else result.exceptionOrNull()?.localizedMessage ?: "Failed to sync image"
+            )
+        }
+    }
+
+    /** Copies a clip (text or image) from the history onto this device's clipboard. */
+    fun copyClip(context: Context, clip: ClipboardItem) {
+        val image = clip.imageBytes
+        if (image == null) {
+            copyToLocalClipboard(context, clip.content, "Copied from ${clip.sourceDeviceName}")
+            return
+        }
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        runCatching { cm.setPrimaryClip(SharedImageStore.clipDataFor(context.applicationContext, image)) }
+            .onSuccess { _snackbarMessages.tryEmit("Image copied from ${clip.sourceDeviceName}") }
+            .onFailure { _snackbarMessages.tryEmit("Couldn't copy image") }
     }
 
     fun copyToLocalClipboard(context: Context, content: String, label: String = "Copied to clipboard") {
@@ -300,6 +349,12 @@ class MainViewModel(
                 syncEnabled = enabled,
                 backgroundMode = diag.activeMode
             )
+        }
+    }
+
+    fun setNotifyIncoming(enabled: Boolean) {
+        viewModelScope.launch {
+            preferences.setNotifyIncoming(enabled)
         }
     }
 
@@ -401,5 +456,6 @@ class MainViewModel(
     private companion object {
         const val TAG = "MainViewModel"
         const val STOP_TIMEOUT_MILLIS = 5000L
+        const val IMAGE_PREVIEW = "[Image]"
     }
 }
