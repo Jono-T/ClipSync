@@ -20,6 +20,7 @@ class PairingLinkTest {
     @Test
     fun `rejects other QR codes`() {
         assertNull(PairingLink.parse("https://example.com/some/page"))
+        assertNull(PairingLink.parse("https://example.com"))
         assertNull(PairingLink.parse("clipbridge://pair"))
         assertNull(PairingLink.parse(""))
     }

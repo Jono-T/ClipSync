@@ -169,6 +169,7 @@ object ClipHistoryPolicy {
 /** The text inside a pairing QR code: clipbridge://pair?code=K7M9-P4X2 */
 object PairingLink {
     private const val PREFIX = "clipbridge://pair?code="
+    private val BARE_CODE = Regex("^[A-Za-z0-9\\- ]+$")
 
     fun build(pairingCode: String): String =
         PREFIX + PairingCodeHelper.formatDisplay(pairingCode)
@@ -181,6 +182,8 @@ object PairingLink {
         } else {
             trimmed
         }
+        // A bare code is letters/digits with optional dashes or spaces; anything else (a URL) isn't.
+        if (!BARE_CODE.matches(candidate)) return null
         return PairingCodeHelper.normalizeCode(candidate)?.let { PairingCodeHelper.formatDisplay(it) }
     }
 }
