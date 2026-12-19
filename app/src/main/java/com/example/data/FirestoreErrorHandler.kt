@@ -14,6 +14,12 @@ enum class OperationType(val value: String) {
     WRITE("write"),
 }
 
+private val roomKeyInPath = Regex("[a-f0-9]{64}")
+
+/** The room key is the room's access secret, so never write it to logcat in full. */
+internal fun redactRoomKeys(path: String): String =
+    roomKeyInPath.replace(path) { it.value.take(6) + "…" }
+
 fun handleFirestoreError(exception: Throwable, operationType: OperationType, path: String?): String {
     val causes = generateSequence(exception) { it.cause }
     val rootError = causes.firstOrNull { it is FirebaseFirestoreException }
@@ -23,7 +29,7 @@ fun handleFirestoreError(exception: Throwable, operationType: OperationType, pat
     val errorInfoJson = JSONObject().apply {
         put("error", rootError.message ?: rootError.toString())
         put("operationType", operationType.value)
-        put("path", path)
+        put("path", path?.let(::redactRoomKeys))
     }
 
     val jsonString = errorInfoJson.toString()

@@ -272,7 +272,7 @@ object ShizukuBridge {
             val primaryPkg = if (Shizuku.getUid() == 0) "android" else "com.android.shell"
             val fallbackPkg = if (primaryPkg == "android") "com.android.shell" else null
             val userId = currentUserId()
-            val clip = ClipData.newPlainText("ClipBridge", text)
+            val clip = newClipData(text)
             val methods = findClipboardMethods(service, "setPrimaryClip")
 
             for (method in methods) {
