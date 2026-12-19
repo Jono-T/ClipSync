@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClipBridge Web</title>
+  <meta name="description" content="End-to-end encrypted clipboard sync with your ClipBridge phones.">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "firebase/app": "https://www.gstatic.com/firebasejs/12.7.0/firebase-app.js",
+        "firebase/firestore": "https://www.gstatic.com/firebasejs/12.7.0/firebase-firestore.js"
+      }
+    }
+  </script>
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">⧉</span>
+      <span>ClipBridge <small>Web</small></span>
+    </div>
+    <div id="room-info" class="room-info" hidden>
+      <button id="show-qr" class="chip" type="button" title="Show pairing QR code"></button>
+      <button id="rename" class="chip ghost" type="button" title="Rename this browser"></button>
+      <button id="unpair" class="chip ghost" type="button">Unpair</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Firebase config, only when config.js doesn't have it -->
+    <section id="view-setup" class="card narrow" hidden>
+      <h1>Connect to your Firebase project</h1>
+      <p>ClipBridge Web talks to the same Firestore database as your phones. Paste the web app config from the
+        Firebase console (<em>Project settings → Your apps → Add app → Web</em>). It's saved in this browser only.</p>
+      <label for="setup-config">Firebase config</label>
+      <textarea id="setup-config" rows="8" spellcheck="false" placeholder='const firebaseConfig = {
+  apiKey: "…",
+  authDomain: "….firebaseapp.com",
+  projectId: "…",
+  appId: "…"
+};'></textarea>
+      <label for="setup-db">Firestore database ID</label>
+      <input id="setup-db" type="text" spellcheck="false">
+      <p id="setup-error" class="error" hidden></p>
+      <button id="setup-save" class="primary" type="button">Save and continue</button>
+    </section>
+
+    <!-- Pairing -->
+    <section id="view-pair" class="card narrow" hidden>
+      <h1>Pair with your phones</h1>
+      <p>Enter the pairing code shown in ClipBridge on your phone (Pair tab). Clips are end-to-end encrypted with this
+        code, so only your devices can read them.</p>
+      <form id="pair-form" autocomplete="off">
+        <label for="pair-code">Pairing code</label>
+        <input id="pair-code" class="mono" type="text" placeholder="K7M9-P4X2" maxlength="24" autocapitalize="characters">
+        <p id="pair-error" class="error" hidden></p>
+        <button id="pair-join" class="primary" type="submit">Join</button>
+      </form>
+      <div class="divider"><span>or</span></div>
+      <button id="pair-create" type="button">Create a new code</button>
+      <p class="hint">Then scan its QR code with ClipBridge on your phone.</p>
+    </section>
+
+    <!-- Main -->
+    <section id="view-main" hidden>
+      <div class="card composer">
+        <textarea id="compose-text" rows="3" placeholder="Type or paste text to send to your phones. Ctrl+V anywhere sends images too."></textarea>
+        <div class="row">
+          <button id="send-text" class="primary" type="button">Send</button>
+          <button id="paste-send" type="button" title="Read your clipboard and send it">Paste &amp; send</button>
+          <label class="button" for="image-input">Send image</label>
+          <input id="image-input" type="file" accept="image/*" hidden>
+          <span class="spacer"></span>
+          <label class="toggle"><input id="opt-autocopy" type="checkbox"> Auto-copy incoming</label>
+          <label class="toggle"><input id="opt-notify" type="checkbox"> Notify</label>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input id="search" type="search" placeholder="Search clips…">
+        <div class="filters" role="group" aria-label="Filter">
+          <button class="filter active" data-filter="all" type="button">All</button>
+          <button class="filter" data-filter="pinned" type="button">Pinned</button>
+          <button class="filter" data-filter="URL" type="button">Links</button>
+          <button class="filter" data-filter="CODE" type="button">Code</button>
+          <button class="filter" data-filter="image" type="button">Images</button>
+        </div>
+      </div>
+
+      <div class="layout">
+        <ul id="clips" class="clips" aria-live="polite"></ul>
+        <aside class="card devices">
+          <h2>Devices</h2>
+          <ul id="devices"></ul>
+        </aside>
+      </div>
+      <p id="empty" class="empty" hidden>No clips yet. Copy something on a paired phone, or send something from here.</p>
+    </section>
+  </main>
+
+  <dialog id="qr-dialog">
+    <h2>Scan with ClipBridge</h2>
+    <p>On your phone: Pair tab → <strong>Scan QR Code</strong>, or point the camera app at it.</p>
+    <img id="qr-image" alt="Pairing QR code">
+    <p id="qr-code" class="mono big"></p>
+    <form method="dialog"><button class="primary">Done</button></form>
+  </dialog>
+
+  <div id="drop-overlay" class="drop-overlay" hidden>Drop an image to send it</div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
