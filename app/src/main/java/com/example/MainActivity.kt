@@ -1,6 +1,13 @@
 package com.example
 
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import com.example.data.PairingCodeHelper
+import com.example.data.PairingLink
+import kotlinx.coroutines.flow.MutableStateFlow
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -97,11 +104,25 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handlePairingLink(intent)
         setContent {
             ClipBridgeTheme {
                 AppContent()
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePairingLink(intent)
+    }
+
+    /** clipbridge://pair?code=… from a pairing QR scanned with the phone's camera app. */
+    private fun handlePairingLink(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (intent.action != Intent.ACTION_VIEW) return
+        PairingLink.parse(data.toString())?.let { pendingPairCode.value = it }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -114,13 +135,48 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** A pairing code from a scanned link, waiting for the user to confirm joining it. */
+val pendingPairCode = MutableStateFlow<String?>(null)
+
 @Composable
 fun AppContent() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val preferences = remember(context) { DevicePreferences(context.applicationContext) }
     val config by preferences.configFlow.collectAsStateWithLifecycle(
         initialValue = LocalSyncConfig(loaded = false)
     )
+    val linkCode by pendingPairCode.collectAsStateWithLifecycle()
+
+    linkCode?.let { code ->
+        if (config.loaded && PairingCodeHelper.normalizeCode(code) == PairingCodeHelper.normalizeCode(config.pairingCode)) {
+            pendingPairCode.value = null
+        } else if (config.loaded) {
+            AlertDialog(
+                onDismissRequest = { pendingPairCode.value = null },
+                title = { Text("Join pairing code?") },
+                text = {
+                    Text(
+                        if (config.roomKey.isBlank()) "Sync this phone's clipboard with the devices using $code."
+                        else "This phone will leave its current pairing and sync with the devices using $code instead."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pendingPairCode.value = null
+                        scope.launch {
+                            preferences.joinPairingRoom(code).onFailure {
+                                Toast.makeText(context, it.message ?: "Invalid pairing code", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }) { Text("Join") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingPairCode.value = null }) { Text("Cancel") }
+                }
+            )
+        }
+    }
 
     when {
         !config.loaded -> {
@@ -327,9 +383,8 @@ fun ClipBridgeMainShell(
                             onFilterChange = viewModel::updateFilter,
                             onPushLocalClipboard = { viewModel.pushLocalClipboard(context) },
                             onAddManualClip = viewModel::pushClipText,
-                            onCopyClip = { clip ->
-                                viewModel.copyToLocalClipboard(context, clip.content, "Copied from ${clip.sourceDeviceName}")
-                            },
+                            onSendImage = { uri -> viewModel.pushImage(context, uri) },
+                            onCopyClip = { clip -> viewModel.copyClip(context, clip) },
                             onCopyPairingCode = {
                                 viewModel.copyToLocalClipboard(context, localConfig.pairingCode, "Pairing code copied")
                             },
@@ -374,6 +429,7 @@ fun ClipBridgeMainShell(
                                 viewModel.setAutoSyncEnabled(context, enabled)
                             },
                             onToggleAutoCopyIncoming = viewModel::setAutoCopyIncoming,
+                            onToggleNotifyIncoming = viewModel::setNotifyIncoming,
                             onLeavePairingRoom = {
                                 scope.launch {
                                     viewModel.leavePairingRoom(context)

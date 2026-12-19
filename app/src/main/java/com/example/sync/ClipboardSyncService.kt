@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -20,6 +21,11 @@ import com.example.data.ClipHistoryPolicy
 import com.example.data.ClipboardItem
 import com.example.data.ClipboardRepository
 import com.example.data.DevicePreferences
+import com.example.data.ImageClipCodec
+import com.example.data.LocalSyncConfig
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -57,6 +63,18 @@ class ClipboardSyncService : Service() {
     @Volatile
     private var hasActiveRoom: Boolean = false
 
+    /** Latest decrypted clips by id, so a notification's Copy button can find its clip. */
+    @Volatile
+    private var latestClipsById: Map<String, ClipboardItem> = emptyMap()
+
+    /** Signalled by the Shizuku clipboard listener when the clipboard changes. */
+    private val shizukuClipChanged = Channel<Unit>(Channel.CONFLATED)
+    private var shizukuListener: ShizukuBridge.ClipListenerHandle? = null
+
+    /** Set when the listener registered but missed a change; we then poll like before. */
+    @Volatile
+    private var shizukuListenerUnreliable: Boolean = false
+
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         handleLocalClipboardChange()
     }
@@ -67,6 +85,7 @@ class ClipboardSyncService : Service() {
         repository = ClipboardRepository(applicationContext)
         preferences = DevicePreferences(applicationContext)
         createNotificationChannel()
+        IncomingClipNotifier.createChannel(this)
         _isRunning.value = true
     }
 
@@ -78,6 +97,9 @@ class ClipboardSyncService : Service() {
             }
             ACTION_SYNC_NOW -> {
                 handleLocalClipboardChange(forcePush = true)
+            }
+            ACTION_COPY_CLIP -> {
+                intent.getStringExtra(EXTRA_CLIP_ID)?.let { copyClipFromNotification(it) }
             }
             ACTION_CAPTURE -> {
                 // Opportunistic read (e.g. when the app gains focus): respect dedupe so an
@@ -133,61 +155,118 @@ class ClipboardSyncService : Service() {
         }
     }
 
+    /**
+     * Watches the clipboard through Shizuku while the app is in the background. It registers a
+     * clipboard listener so it only reads when something changes; a slow safety read catches a
+     * listener that never fires, and then it falls back to polling (only while the screen is on).
+     */
     private fun startShizukuBackgroundMonitor() {
         if (shizukuMonitorJob?.isActive == true) return
         shizukuMonitorJob = serviceScope.launch {
-            while (isActive) {
-                if (hasActiveRoom &&
-                    ShizukuBridge.isShizukuRunning() &&
-                    ShizukuBridge.hasShizukuPermission()
-                ) {
-                    val text = ShizukuBridge.readClipboardViaShizuku(applicationContext)
-                    if (!text.isNullOrBlank()) {
-                        processDetectedClipboardText(text, forcePush = false)
+            try {
+                while (isActive) {
+                    val ready = hasActiveRoom &&
+                        ShizukuBridge.isShizukuRunning() &&
+                        ShizukuBridge.hasShizukuPermission()
+                    if (!ready) {
+                        releaseShizukuListener()
+                        delay(SHIZUKU_IDLE_CHECK_MS)
+                        continue
+                    }
+                    if (shizukuListener == null && !shizukuListenerUnreliable) {
+                        shizukuListener = ShizukuBridge.registerClipChangedListener {
+                            shizukuClipChanged.trySend(Unit)
+                        }
+                        Log.i(TAG, if (shizukuListener != null) "Shizuku clip listener active" else "Shizuku clip listener unavailable; polling")
+                    }
+                    val listening = shizukuListener != null
+                    val signalled = if (listening) {
+                        withTimeoutOrNull(SHIZUKU_SAFETY_READ_MS) { shizukuClipChanged.receive() } != null
+                    } else {
+                        delay(if (isScreenOn()) SHIZUKU_POLL_MS else SHIZUKU_SCREEN_OFF_POLL_MS)
+                        false
+                    }
+                    val clip = ClipContentReader.read(applicationContext, ShizukuBridge.readClipDataViaShizuku())
+                        ?: continue
+                    val pushed = processDetectedClip(clip, forcePush = false)
+                    if (listening && !signalled && pushed) {
+                        Log.w(TAG, "Clipboard changed without a listener callback; switching to polling")
+                        shizukuListenerUnreliable = true
+                        releaseShizukuListener()
                     }
                 }
-                delay(1000L)
+            } finally {
+                releaseShizukuListener()
             }
         }
     }
+
+    private fun releaseShizukuListener() {
+        shizukuListener?.let { ShizukuBridge.unregisterClipChangedListener(it) }
+        shizukuListener = null
+    }
+
+    private fun isScreenOn(): Boolean =
+        runCatching { getSystemService(PowerManager::class.java).isInteractive }.getOrDefault(true)
 
     private fun handleLocalClipboardChange(forcePush: Boolean = false) {
         serviceScope.launch {
             val config = preferences.getSnapshot()
             if (config.roomKey.isBlank()) return@launch
             hasActiveRoom = true
-            val text = readCurrentClipboardText() ?: return@launch
-            processDetectedClipboardText(text, forcePush = forcePush)
+            val clip = readCurrentClip() ?: return@launch
+            processDetectedClip(clip, forcePush = forcePush)
         }
     }
 
-    private suspend fun processDetectedClipboardText(text: String, forcePush: Boolean) {
+    /** Pushes [clip] unless it was already synced. Returns true if something new was pushed. */
+    private suspend fun processDetectedClip(clip: LocalClip, forcePush: Boolean): Boolean {
         val config = preferences.getSnapshot()
-        if (config.roomKey.isBlank()) return
-        val hash = ClipClassifier.sha256Hex(text)
-        if (!forcePush && (hash == lastIncomingHash || hash == lastOutgoingHash)) {
-            return
+        if (config.roomKey.isBlank()) return false
+        val hash = when (clip) {
+            is LocalClip.Text -> ClipClassifier.sha256Hex(clip.text)
+            is LocalClip.Image -> ClipClassifier.sha256Hex(clip.sourceKey)
         }
-        if (!forcePush && !config.autoSyncEnabled) return
+        if (!forcePush && (hash == lastIncomingHash || hash == lastOutgoingHash)) {
+            return false
+        }
+        if (!forcePush && !config.autoSyncEnabled) return false
         if (!forcePush && config.lastSyncedHash == hash) {
             lastOutgoingHash = hash
-            return
+            return false
         }
 
         lastOutgoingHash = hash
         lastIncomingHash = ""
-        val result = repository.pushClip(
-            roomKey = config.roomKey,
-            content = text,
-            sourceDeviceId = config.deviceId,
-            sourceDeviceName = config.deviceName
-        )
+        val result = when (clip) {
+            is LocalClip.Text -> repository.pushClip(
+                roomKey = config.roomKey,
+                content = clip.text,
+                sourceDeviceId = config.deviceId,
+                sourceDeviceName = config.deviceName
+            )
+            is LocalClip.Image -> {
+                val bytes = withContext(Dispatchers.IO) {
+                    ImageClipCodec.encodeForSync(applicationContext, clip.uri)
+                }
+                if (bytes == null) {
+                    // Usually a URI we weren't granted (e.g. read via Shizuku in the background).
+                    Log.i(TAG, "Couldn't read the copied image; open ClipBridge or share it to sync it")
+                    return false
+                }
+                repository.pushImage(config.roomKey, bytes, config.deviceId, config.deviceName)
+            }
+        }
         if (result.isSuccess) {
             preferences.setLastSyncedHash(hash)
-            _lastEventText.value = "Synced copy (${text.take(28)})"
-        } else {
-            Log.w(TAG, "Failed to push clipboard for room=${config.roomKey.take(8)}")
+            _lastEventText.value = when (clip) {
+                is LocalClip.Text -> "Synced copy (${clip.text.take(28)})"
+                is LocalClip.Image -> "Synced image"
+            }
+            return true
         }
+        Log.w(TAG, "Failed to push clipboard for room=${config.roomKey.take(8)}")
+        return false
     }
 
     private fun startRemoteObserver() {
@@ -206,6 +285,7 @@ class ClipboardSyncService : Service() {
                     while (isActive) {
                         try {
                             repository.observeClips(roomKey).collectLatest { clips ->
+                                latestClipsById = clips.associateBy { it.id }
                                 val latest = clips
                                     .maxByOrNull { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
                                 if (!initialSnapshotProcessed) {
@@ -220,7 +300,7 @@ class ClipboardSyncService : Service() {
                                 }
                                 if (latest == null) return@collectLatest
                                 val config = preferences.getSnapshot()
-                                applyRemoteClipIfNeeded(latest, config.deviceId, config.autoCopyIncoming)
+                                handleIncomingClip(latest, config)
                                 pruneHistoryIfNeeded(roomKey, clips)
                             }
                         } catch (e: CancellationException) {
@@ -239,40 +319,66 @@ class ClipboardSyncService : Service() {
      * history (and every snapshot the observers download) grows forever. Pinned clips are kept.
      */
     private suspend fun pruneHistoryIfNeeded(roomKey: String, clips: List<ClipboardItem>) {
-        val overflow = ClipHistoryPolicy.overflowIds(clips, MAX_UNPINNED_CLIPS)
+        val overflow = ClipHistoryPolicy.overflowIds(clips, MAX_UNPINNED_CLIPS, MAX_UNPINNED_IMAGES)
         if (overflow.isEmpty()) return
         repository.deleteClips(roomKey, overflow).onFailure {
             Log.w(TAG, "Failed to prune ${overflow.size} old clips", it)
         }
     }
 
-    private suspend fun applyRemoteClipIfNeeded(
-        clip: ClipboardItem,
-        localDeviceId: String,
-        autoCopyIncoming: Boolean
-    ) {
-        if (!autoCopyIncoming) return
-        if (clip.sourceDeviceId == localDeviceId) return
-        if (clip.content.isBlank()) return
+    /** Auto-copies and/or notifies for a clip that arrived from another device. */
+    private suspend fun handleIncomingClip(clip: ClipboardItem, config: LocalSyncConfig) {
+        if (clip.sourceDeviceId == config.deviceId) return
+        if (clip.content.isBlank() && clip.imageBytes == null) return
         val hash = clip.contentHash.ifBlank { ClipClassifier.sha256Hex(clip.content) }
         if (hash == lastIncomingHash || hash == lastOutgoingHash) return
-
         lastIncomingHash = hash
-        lastOutgoingHash = ""
-        preferences.setLastSyncedHash(hash)
 
-        val wroteViaShizuku = ShizukuBridge.writeClipboardViaShizuku(clip.content)
-        if (wroteViaShizuku) {
-            _lastEventText.value = "Received from ${clip.sourceDeviceName}"
-            return
+        var copied = false
+        if (config.autoCopyIncoming) {
+            lastOutgoingHash = ""
+            preferences.setLastSyncedHash(hash)
+            copied = writeToSystemClipboard(clip)
+            if (copied) _lastEventText.value = "Received from ${clip.sourceDeviceName}"
         }
+        if (config.notifyIncoming) {
+            IncomingClipNotifier.show(applicationContext, clip, copied)
+        }
+    }
 
-        kotlinx.coroutines.withContext(Dispatchers.Main) {
+    private fun copyClipFromNotification(clipId: String) {
+        serviceScope.launch {
+            val clip = latestClipsById[clipId] ?: run {
+                IncomingClipNotifier.cancel(applicationContext)
+                return@launch
+            }
+            val hash = clip.contentHash.ifBlank { ClipClassifier.sha256Hex(clip.content) }
+            lastIncomingHash = hash
+            lastOutgoingHash = ""
+            preferences.setLastSyncedHash(hash)
+            if (writeToSystemClipboard(clip)) {
+                _lastEventText.value = "Copied from ${clip.sourceDeviceName}"
+                IncomingClipNotifier.show(applicationContext, clip, copied = true)
+            }
+        }
+    }
+
+    /** Puts [clip] on this device's clipboard. Apps may set the clipboard from the background. */
+    private suspend fun writeToSystemClipboard(clip: ClipboardItem): Boolean {
+        val image = clip.imageBytes
+        if (image == null && ShizukuBridge.writeClipboardViaShizuku(clip.content)) return true
+        return withContext(Dispatchers.Main) {
             runCatching {
-                clipboardManager.setPrimaryClip(newClipData(clip.content))
-                _lastEventText.value = "Received from ${clip.sourceDeviceName}"
-            }.onFailure {
+                val data = if (image != null) {
+                    SharedImageStore.clipDataFor(applicationContext, image)
+                } else {
+                    newClipData(clip.content)
+                }
+                clipboardManager.setPrimaryClip(data)
+                true
+            }.getOrElse {
                 Log.w(TAG, "Failed to write incoming clip to system clipboard", it)
+                false
             }
         }
     }
@@ -298,13 +404,11 @@ class ClipboardSyncService : Service() {
         }
     }
 
-    private fun readCurrentClipboardText(): String? {
-        val shizukuText = ShizukuBridge.readClipboardViaShizuku(applicationContext)
-        if (!shizukuText.isNullOrBlank()) return shizukuText
+    private fun readCurrentClip(): LocalClip? {
+        ClipContentReader.read(applicationContext, ShizukuBridge.readClipDataViaShizuku())?.let { return it }
         return runCatching {
             if (!clipboardManager.hasPrimaryClip()) return@runCatching null
-            val item = clipboardManager.primaryClip?.getItemAt(0) ?: return@runCatching null
-            item.coerceToText(applicationContext)?.toString()?.takeIf { it.isNotBlank() }
+            ClipContentReader.read(applicationContext, clipboardManager.primaryClip)
         }.getOrNull()
     }
 
@@ -370,7 +474,15 @@ class ClipboardSyncService : Service() {
         const val ACTION_STOP = "com.example.sync.ACTION_STOP"
         const val ACTION_SYNC_NOW = "com.example.sync.ACTION_SYNC_NOW"
         const val ACTION_CAPTURE = "com.example.sync.ACTION_CAPTURE"
+        const val ACTION_COPY_CLIP = "com.example.sync.ACTION_COPY_CLIP"
+        const val EXTRA_CLIP_ID = "clip_id"
         private const val MAX_UNPINNED_CLIPS = 200
+        // Images are up to ~800 KB each in Firestore, so keep far fewer of them.
+        private const val MAX_UNPINNED_IMAGES = 10
+        private const val SHIZUKU_IDLE_CHECK_MS = 5_000L
+        private const val SHIZUKU_SAFETY_READ_MS = 30_000L
+        private const val SHIZUKU_POLL_MS = 1_000L
+        private const val SHIZUKU_SCREEN_OFF_POLL_MS = 10_000L
         // "Last seen" only needs minute-level accuracy; 15 min cuts wakeups and Firestore writes.
         private const val HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000L
 

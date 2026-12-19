@@ -128,6 +128,9 @@ dependencies {
   implementation(libs.shizuku.api)
   implementation(libs.shizuku.provider)
   implementation(libs.hiddenapibypass)
+  // QR pairing: zxing draws the code, Google's code scanner reads it (no camera permission).
+  implementation(libs.zxing.core)
+  implementation(libs.play.services.code.scanner)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
   testImplementation(libs.androidx.junit)

@@ -3,6 +3,7 @@ package com.example.data
 import androidx.annotation.Keep
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 import java.security.MessageDigest
@@ -13,7 +14,10 @@ enum class ClipContentType(val label: String) {
     URL("Link"),
     CODE("Code"),
     OTP("OTP"),
-    EMAIL("Email");
+    EMAIL("Email"),
+
+    /** Local only: images are always stored as TEXT on the server so it can't tell them apart. */
+    IMAGE("Image");
 
     companion object {
         fun fromRaw(raw: String?): ClipContentType =
@@ -24,7 +28,10 @@ enum class ClipContentType(val label: String) {
 enum class BackgroundAccessMode(val label: String) {
     STANDARD("Foreground"),
     SHIZUKU("Shizuku"),
-    ADB("ADB");
+    ADB("ADB"),
+
+    /** The web companion (browser tab). */
+    WEB("Web");
 
     companion object {
         fun fromRaw(raw: String?): BackgroundAccessMode =
@@ -44,9 +51,15 @@ data class ClipboardItem(
     val sourceDeviceName: String = "",
     val pinned: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+    /** Decrypted image, for image clips. Never written to Firestore. */
+    @get:Exclude val imageBytes: ByteArray? = null
 ) {
+    @get:Exclude
     val parsedType: ClipContentType get() = ClipContentType.fromRaw(contentType)
+
+    @get:Exclude
+    val isImage: Boolean get() = imageBytes != null
 }
 
 @Keep
@@ -124,23 +137,50 @@ object ClipClassifier {
         }
     }
 
-    fun sha256Hex(content: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8))
+    fun sha256Hex(content: String): String = sha256Hex(content.toByteArray(Charsets.UTF_8))
+
+    fun sha256Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
     }
 }
 
 object ClipHistoryPolicy {
     /**
-     * Returns the ids of the unpinned clips that fall outside the newest [maxUnpinned], ordered
-     * by last update. Pinned clips are never returned.
+     * Returns the ids of the unpinned clips that fall outside the newest [maxUnpinned], plus any
+     * unpinned images beyond the newest [maxUnpinnedImages] (images are large, so fewer are
+     * kept). Ordered by last update. Pinned clips are never returned.
      */
-    fun overflowIds(clips: List<ClipboardItem>, maxUnpinned: Int): List<String> {
-        val unpinned = clips.filter { !it.pinned && it.id.isNotBlank() }
-        if (unpinned.size <= maxUnpinned) return emptyList()
-        return unpinned
+    fun overflowIds(
+        clips: List<ClipboardItem>,
+        maxUnpinned: Int,
+        maxUnpinnedImages: Int = Int.MAX_VALUE
+    ): List<String> {
+        val unpinned = clips
+            .filter { !it.pinned && it.id.isNotBlank() }
             .sortedByDescending { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
-            .drop(maxUnpinned.coerceAtLeast(0))
-            .map { it.id }
+        val overflow = linkedSetOf<String>()
+        unpinned.drop(maxUnpinned.coerceAtLeast(0)).mapTo(overflow) { it.id }
+        unpinned.filter { it.isImage }.drop(maxUnpinnedImages.coerceAtLeast(0)).mapTo(overflow) { it.id }
+        return overflow.toList()
+    }
+}
+
+/** The text inside a pairing QR code: clipbridge://pair?code=K7M9-P4X2 */
+object PairingLink {
+    private const val PREFIX = "clipbridge://pair?code="
+
+    fun build(pairingCode: String): String =
+        PREFIX + PairingCodeHelper.formatDisplay(pairingCode)
+
+    /** Pulls a pairing code out of a scanned QR (a pairing link or a bare code), or null. */
+    fun parse(scanned: String): String? {
+        val trimmed = scanned.trim()
+        val candidate = if (trimmed.startsWith("clipbridge://", ignoreCase = true)) {
+            Regex("[?&]code=([^&#]+)").find(trimmed)?.groupValues?.get(1) ?: return null
+        } else {
+            trimmed
+        }
+        return PairingCodeHelper.normalizeCode(candidate)?.let { PairingCodeHelper.formatDisplay(it) }
     }
 }

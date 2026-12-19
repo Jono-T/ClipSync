@@ -15,4 +15,12 @@
     <string name="empty_clips_title">Ready to Sync</string>
     <string name="empty_clips_subtitle">Copy anything on this phone or any paired Android device and it will appear here automatically.</string>
     <string name="shizuku_section_title">Background Access (Shizuku &amp; ADB)</string>
+    <string name="incoming_channel_name">Incoming clips</string>
+    <string name="incoming_channel_desc">Shows clips that arrive from your other devices, with a Copy button.</string>
+    <string name="incoming_new_title">New clip from %1$s</string>
+    <string name="incoming_copied_title">Copied from %1$s</string>
+    <string name="incoming_image_text">Image</string>
+    <string name="incoming_hidden_text">One-time code</string>
+    <string name="incoming_copy_action">Copy</string>
+    <string name="share_target_label">Send to paired devices</string>
 </resources>

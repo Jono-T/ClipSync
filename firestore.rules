@@ -27,7 +27,7 @@ service cloud.firestore {
     }
 
     function isValidBackgroundMode(value) {
-      return value in ['STANDARD', 'SHIZUKU', 'ADB'];
+      return value in ['STANDARD', 'SHIZUKU', 'ADB', 'WEB'];
     }
 
     function isValidClip(data, roomKey) {
@@ -35,7 +35,9 @@ service cloud.firestore {
              data.roomKey == roomKey &&
              data.content is string &&
              data.content.size() >= 1 &&
-             data.content.size() <= 100000 &&
+             // Up to 950k characters so end-to-end encrypted images (≤600 KB) fit inside
+             // Firestore's 1 MiB document limit. Text clips are capped far lower by the app.
+             data.content.size() <= 950000 &&
              data.contentHash is string &&
              data.contentHash.size() >= 1 &&
              data.contentHash.size() <= 128 &&

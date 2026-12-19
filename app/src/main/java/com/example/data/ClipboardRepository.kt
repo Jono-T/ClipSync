@@ -35,6 +35,14 @@ class ClipboardRepository(
 
     /** Swaps the encrypted payload for plaintext; drops clips that don't decrypt with our key. */
     private fun decryptItem(item: ClipboardItem, cipher: ClipCipher): ClipboardItem? {
+        cipher.decryptBytes(item.content)?.let { bytes ->
+            return item.copy(
+                content = "",
+                contentHash = ClipClassifier.sha256Hex(bytes),
+                contentType = ClipContentType.IMAGE.name,
+                imageBytes = bytes
+            )
+        }
         val plaintext = cipher.decrypt(item.content) ?: return null
         return item.copy(
             content = plaintext,
@@ -112,19 +120,43 @@ class ClipboardRepository(
         content: String,
         sourceDeviceId: String,
         sourceDeviceName: String
+    ): Result<String> = pushEncrypted(roomKey, sourceDeviceId, sourceDeviceName) { cipher ->
+        val normalized = ClipCipher.truncateUtf8(content)
+        require(normalized.isNotBlank()) { "Clipboard content cannot be empty." }
+        // Only ciphertext and a keyed hash leave the device.
+        cipher.encrypt(normalized) to cipher.contentHash(normalized)
+    }
+
+    /** Uploads an already-encoded image (see [ImageClipCodec.encodeForSync]). */
+    suspend fun pushImage(
+        roomKey: String,
+        imageBytes: ByteArray,
+        sourceDeviceId: String,
+        sourceDeviceName: String
+    ): Result<String> = pushEncrypted(roomKey, sourceDeviceId, sourceDeviceName) { cipher ->
+        require(imageBytes.isNotEmpty()) { "Image is empty." }
+        require(imageBytes.size <= ImageClipCodec.MAX_ENCODED_BYTES) { "Image is too large to sync." }
+        cipher.encryptBytes(imageBytes) to cipher.contentHash(imageBytes)
+    }
+
+    /**
+     * Writes a clip, or bumps the existing clip with the same keyed hash to the top. [seal]
+     * returns the encrypted content and its keyed hash. The type is recomputed after
+     * decryption, so the server always sees TEXT rather than learning "this is an OTP".
+     */
+    private suspend fun pushEncrypted(
+        roomKey: String,
+        sourceDeviceId: String,
+        sourceDeviceName: String,
+        seal: (ClipCipher) -> Pair<String, String>
     ): Result<String> {
         var docPath = "syncRooms/$roomKey/clips"
         return try {
             val validKey = validateRoomKey(roomKey)
             val cipher = requireCipher(validKey)
-            val normalized = ClipCipher.truncateUtf8(content)
-            require(normalized.isNotBlank()) { "Clipboard content cannot be empty." }
+            val (encrypted, hash) = seal(cipher)
             val cleanDeviceId = sourceDeviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128).ifBlank { "android_device" }
             val cleanDeviceName = sourceDeviceName.trim().take(100).ifBlank { "Android Device" }
-            // Only ciphertext and a keyed hash leave the device. The type is recomputed after
-            // decryption, so the server always sees TEXT rather than learning "this is an OTP".
-            val hash = cipher.contentHash(normalized)
-            val encrypted = cipher.encrypt(normalized)
             val contentType = ClipContentType.TEXT.name
 
             val clipsRef = db.collection("syncRooms").document(validKey).collection("clips")

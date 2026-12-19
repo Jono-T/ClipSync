@@ -1,5 +1,11 @@
 package com.example.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -53,11 +59,15 @@ fun BridgeSetupScreen(
     onCopyCommand: (String, String) -> Unit,
     onToggleAutoSync: (Boolean) -> Unit,
     onToggleAutoCopyIncoming: (Boolean) -> Unit,
+    onToggleNotifyIncoming: (Boolean) -> Unit,
     onLeavePairingRoom: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val packageName = context.packageName
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
     val adbShizukuStartCmd = remember { ShizukuBridge.adbStartShizukuCommand() }
     val adbGrantCmd = remember(packageName) { ShizukuBridge.adbGrantCommand(packageName) }
     val adbBatteryCmd = remember(packageName) { ShizukuBridge.adbBatteryWhitelistCommand(packageName) }
@@ -296,6 +306,36 @@ fun BridgeSetupScreen(
                             checked = localConfig.autoCopyIncoming,
                             onCheckedChange = onToggleAutoCopyIncoming,
                             modifier = Modifier.testTag("auto_copy_incoming_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Notify on incoming clips", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Show a notification when a clip arrives. With auto-paste off, it has a Copy button.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = localConfig.notifyIncoming,
+                            onCheckedChange = { enabled ->
+                                if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                                    PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                onToggleNotifyIncoming(enabled)
+                            },
+                            modifier = Modifier.testTag("notify_incoming_switch")
                         )
                     }
 

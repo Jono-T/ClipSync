@@ -1,5 +1,13 @@
 package com.example.ui
 
+import android.net.Uri
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.example.data.ImageClipCodec
+import com.example.sync.SharedImageStore
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -93,6 +101,7 @@ fun ClipboardScreen(
     onFilterChange: (ClipFilter) -> Unit,
     onPushLocalClipboard: () -> Unit,
     onAddManualClip: (String) -> Unit,
+    onSendImage: (Uri) -> Unit,
     onCopyClip: (ClipboardItem) -> Unit,
     onCopyPairingCode: () -> Unit,
     onTogglePin: (ClipboardItem) -> Unit,
@@ -105,6 +114,10 @@ fun ClipboardScreen(
 ) {
     val context = LocalContext.current
     var showAddDialog by remember { mutableStateOf(false) }
+    // The system photo picker needs no storage permission.
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) onSendImage(uri)
+    }
     var showClearDialog by remember { mutableStateOf(false) }
 
     val notificationLauncher = rememberLauncherForActivityResult(
@@ -256,9 +269,16 @@ fun ClipboardScreen(
                                 onCopy = { onCopyClip(clip) },
                                 onTogglePin = { onTogglePin(clip) },
                                 onShare = {
+                                    val image = clip.imageBytes
                                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_TEXT, clip.content)
+                                        if (image != null) {
+                                            type = ImageClipCodec.mimeType(image) ?: "image/*"
+                                            putExtra(Intent.EXTRA_STREAM, SharedImageStore.uriFor(context, image))
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        } else {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, clip.content)
+                                        }
                                     }
                                     context.startActivity(Intent.createChooser(shareIntent, "Share clip"))
                                 },
@@ -289,6 +309,10 @@ fun ClipboardScreen(
             onSubmit = { text ->
                 onAddManualClip(text)
                 showAddDialog = false
+            },
+            onPickImage = {
+                showAddDialog = false
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }
         )
     }
@@ -617,7 +641,25 @@ private fun ClipboardItemCard(
                 )
             }
 
-            Text(
+            val image = clip.imageBytes
+            if (image != null) {
+                val thumbnail = remember(clip.id, clip.contentHash) {
+                    ImageClipCodec.decodeSampled(image, 720)?.asImageBitmap()
+                }
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail,
+                        contentDescription = "Copied image",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = if (expanded) 480.dp else 200.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
+                } else {
+                    Text("Image can't be shown", style = MaterialTheme.typography.bodySmall)
+                }
+            } else Text(
                 text = clip.content,
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontFamily = if (clip.parsedType == ClipContentType.CODE || clip.parsedType == ClipContentType.OTP || clip.parsedType == ClipContentType.URL) {
@@ -751,7 +793,8 @@ private fun EmptyClipsCard(
 @Composable
 private fun AddClipDialog(
     onDismiss: () -> Unit,
-    onSubmit: (String) -> Unit
+    onSubmit: (String) -> Unit,
+    onPickImage: () -> Unit
 ) {
     var text by remember { mutableStateOf("") }
     AlertDialog(
@@ -779,8 +822,16 @@ private fun AddClipDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
+            Row {
+                TextButton(
+                    onClick = onPickImage,
+                    modifier = Modifier.testTag("send_image_button")
+                ) {
+                    Text("Send Image")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
             }
         }
     )

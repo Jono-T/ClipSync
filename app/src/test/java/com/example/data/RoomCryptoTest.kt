@@ -95,4 +95,41 @@ class RoomCryptoTest {
         assertEquals("😀😀", cut)
         assertEquals("short", ClipCipher.truncateUtf8("short", maxBytes = 10))
     }
+
+    @Test
+    fun `binary content round-trips and is kept apart from text`() {
+        val c = cipher("K7M9P4X2")
+        val image = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1, 2, 3)
+        val sealed = c.encryptBytes(image)
+        assertTrue(sealed.startsWith("e2b:"))
+        assertTrue(image.contentEquals(c.decryptBytes(sealed)))
+        assertNull(c.decrypt(sealed))
+        assertNull(c.decryptBytes(c.encrypt("hello")))
+        assertNull(cipher("ZZZZ2222").decryptBytes(sealed))
+    }
+
+    /**
+     * Fixed vectors shared with the web companion's tests (web/crypto.test.mjs), produced
+     * independently with Python's hashlib + cryptography, so both apps provably interoperate.
+     */
+    @Test
+    fun `matches the cross-platform test vectors`() {
+        val secrets = RoomCrypto.deriveFromCode("K7M9P4X2")
+        assertEquals("540a6a00acd005218a57abc5ef2f39bdd175ea6d77839c965d0065e9820ed595", secrets.roomKey)
+        val c = RoomCrypto.cipherFor(
+            secrets,
+            encode = { Base64.getEncoder().encodeToString(it) },
+            decode = { Base64.getDecoder().decode(it) }
+        )
+        assertEquals(
+            "Hello from ClipBridge \uD83D\uDC4B",
+            c.decrypt("e2:AAECAwQFBgcICQoLNGha0UgPgH/YoNcVoKWWrxhRhurz3yYf+vfz8rr3P8zABdAjgPK1MuHd")
+        )
+        assertEquals(
+            "6ad4b1a6dcaaa082045ed36f6258d3a09f57d1bf63c547fd0be0cf1ed7aa49e6",
+            c.contentHash("Hello from ClipBridge \uD83D\uDC4B")
+        )
+        val image = c.decryptBytes("e2b:AAECAwQFBgcICQoLg9XJXSYt5Ql5CMVds5023K2u/6E165Kk")
+        assertTrue(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4).contentEquals(image))
+    }
 }

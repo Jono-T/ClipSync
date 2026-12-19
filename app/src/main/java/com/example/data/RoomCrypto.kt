@@ -104,21 +104,34 @@ class ClipCipher internal constructor(
     private val random = SecureRandom()
 
     /** Encrypts [plaintext] as "e2:" + base64(iv || ciphertext || tag), bound to this room. */
-    fun encrypt(plaintext: String): String {
+    fun encrypt(plaintext: String): String = PREFIX + encode(seal(plaintext.toByteArray(Charsets.UTF_8)))
+
+    /** Returns null when [payload] isn't ours, was tampered with, or belongs to another room. */
+    fun decrypt(payload: String): String? {
+        if (!payload.startsWith(PREFIX)) return null
+        return open(payload.substring(PREFIX.length))?.let { String(it, Charsets.UTF_8) }
+    }
+
+    /** Encrypts binary content (images) as "e2b:" + base64(iv || ciphertext || tag). */
+    fun encryptBytes(data: ByteArray): String = BINARY_PREFIX + encode(seal(data))
+
+    fun decryptBytes(payload: String): ByteArray? {
+        if (!payload.startsWith(BINARY_PREFIX)) return null
+        return open(payload.substring(BINARY_PREFIX.length))
+    }
+
+    private fun seal(data: ByteArray): ByteArray {
         val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
         val cipher = Cipher.getInstance(TRANSFORMATION).apply {
             init(Cipher.ENCRYPT_MODE, SecretKeySpec(encKey, "AES"), GCMParameterSpec(TAG_BITS, iv))
             updateAAD(roomKey.toByteArray(Charsets.UTF_8))
         }
-        val sealed = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-        return PREFIX + encode(iv + sealed)
+        return iv + cipher.doFinal(data)
     }
 
-    /** Returns null when [payload] isn't ours, was tampered with, or belongs to another room. */
-    fun decrypt(payload: String): String? {
-        if (!payload.startsWith(PREFIX)) return null
+    private fun open(encoded: String): ByteArray? {
         return try {
-            val raw = decode(payload.substring(PREFIX.length))
+            val raw = decode(encoded)
             if (raw.size <= IV_BYTES) return null
             val cipher = Cipher.getInstance(TRANSFORMATION).apply {
                 init(
@@ -128,7 +141,7 @@ class ClipCipher internal constructor(
                 )
                 updateAAD(roomKey.toByteArray(Charsets.UTF_8))
             }
-            String(cipher.doFinal(raw, IV_BYTES, raw.size - IV_BYTES), Charsets.UTF_8)
+            cipher.doFinal(raw, IV_BYTES, raw.size - IV_BYTES)
         } catch (_: GeneralSecurityException) {
             null
         } catch (_: IllegalArgumentException) {
@@ -137,17 +150,20 @@ class ClipCipher internal constructor(
     }
 
     /** Keyed hash for server-side dedupe: equal clips match, but the server can't test guesses (e.g. OTPs). */
-    fun contentHash(plaintext: String): String =
+    fun contentHash(plaintext: String): String = contentHash(plaintext.toByteArray(Charsets.UTF_8))
+
+    fun contentHash(data: ByteArray): String =
         RoomCrypto.toHex(
             Mac.getInstance("HmacSHA256").run {
                 init(SecretKeySpec(hashKey, "HmacSHA256"))
-                doFinal(plaintext.toByteArray(Charsets.UTF_8))
+                doFinal(data)
             }
         )
 
     companion object {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val PREFIX = "e2:"
+        private const val BINARY_PREFIX = "e2b:"
         private const val IV_BYTES = 12
         private const val TAG_BITS = 128
 
