@@ -19,3 +19,18 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# --- ClipBridge ---
+# Firestore maps documents onto these classes by reflection (also annotated @Keep).
+-keep class com.example.data.ClipboardItem { *; }
+-keep class com.example.data.SyncDevice { *; }
+
+# Shizuku binder/AIDL classes and the hidden-API bypass are reached via reflection and binder
+# transactions; keep them intact.
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }
+-dontwarn org.lsposed.hiddenapibypass.**
+
+# Keep line numbers so release crash reports are readable.
+-keepattributes SourceFile,LineNumberTable

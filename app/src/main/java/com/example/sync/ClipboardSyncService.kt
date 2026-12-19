@@ -1,18 +1,15 @@
 package com.example.sync
 
-import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
-import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -58,9 +55,6 @@ class ClipboardSyncService : Service() {
     private var initialSnapshotProcessed: Boolean = false
 
     @Volatile
-    private var userStoppedExplicitly: Boolean = false
-
-    @Volatile
     private var hasActiveRoom: Boolean = false
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -79,7 +73,6 @@ class ClipboardSyncService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                userStoppedExplicitly = true
                 stopSyncService()
                 return START_NOT_STICKY
             }
@@ -93,8 +86,15 @@ class ClipboardSyncService : Service() {
             }
         }
 
-        userStoppedExplicitly = false
-        startForeground(NOTIFICATION_ID, buildNotification())
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification())
+        } catch (e: Exception) {
+            // e.g. ForegroundServiceStartNotAllowedException when started from the background.
+            // Stop quietly instead of letting the system crash the app.
+            Log.w(TAG, "Not allowed to start in the foreground right now", e)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         attachClipboardListener()
         startShizukuBackgroundMonitor()
         startRemoteObserver()
@@ -102,11 +102,14 @@ class ClipboardSyncService : Service() {
         return START_STICKY
     }
 
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        super.onTaskRemoved(rootIntent)
-        if (!userStoppedExplicitly && hasActiveRoom) {
-            scheduleServiceRestart()
-        }
+    /**
+     * Android 15+ calls this when a time-limited foreground service type runs out of time. Our
+     * type (specialUse) has no limit, but stop cleanly if the system ever asks: a service that
+     * ignores this is crashed by the system.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Foreground service timed out (type=$fgsType); stopping")
+        stopSyncService()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -119,26 +122,6 @@ class ClipboardSyncService : Service() {
         heartbeatJob?.cancel()
         serviceScope.cancel()
         _isRunning.value = false
-    }
-
-    private fun scheduleServiceRestart() {
-        runCatching {
-            val restartIntent = Intent(applicationContext, SyncRestartReceiver::class.java)
-            val pendingIntent = PendingIntent.getBroadcast(
-                applicationContext,
-                2002,
-                restartIntent,
-                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            alarmManager.set(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + 1500L,
-                pendingIntent
-            )
-        }.onFailure {
-            Log.w(TAG, "Unable to schedule service restart", it)
-        }
     }
 
     private fun attachClipboardListener() {
@@ -286,7 +269,7 @@ class ClipboardSyncService : Service() {
 
         kotlinx.coroutines.withContext(Dispatchers.Main) {
             runCatching {
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("ClipBridge", clip.content))
+                clipboardManager.setPrimaryClip(newClipData(clip.content))
                 _lastEventText.value = "Received from ${clip.sourceDeviceName}"
             }.onFailure {
                 Log.w(TAG, "Failed to write incoming clip to system clipboard", it)
@@ -310,7 +293,7 @@ class ClipboardSyncService : Service() {
                         backgroundMode = diag.activeMode
                     )
                 }
-                delay(120_000L)
+                delay(HEARTBEAT_INTERVAL_MS)
             }
         }
     }
@@ -388,6 +371,8 @@ class ClipboardSyncService : Service() {
         const val ACTION_SYNC_NOW = "com.example.sync.ACTION_SYNC_NOW"
         const val ACTION_CAPTURE = "com.example.sync.ACTION_CAPTURE"
         private const val MAX_UNPINNED_CLIPS = 200
+        // "Last seen" only needs minute-level accuracy; 15 min cuts wakeups and Firestore writes.
+        private const val HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()

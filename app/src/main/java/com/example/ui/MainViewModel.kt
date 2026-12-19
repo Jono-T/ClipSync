@@ -1,6 +1,5 @@
 package com.example.ui
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.util.Log
@@ -16,6 +15,7 @@ import com.example.data.SyncDevice
 import com.example.sync.BridgeDiagnosticState
 import com.example.sync.ClipboardSyncService
 import com.example.sync.ShizukuBridge
+import com.example.sync.newClipData
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -217,7 +217,7 @@ class MainViewModel(
 
     fun copyToLocalClipboard(context: Context, content: String, label: String = "Copied to clipboard") {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("ClipBridge", content))
+        cm.setPrimaryClip(newClipData(content))
         _localClipboardPreview.value = content
         _snackbarMessages.tryEmit(label)
         viewModelScope.launch {

@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/clipbridge_icon_fg_1797467061970"
+        android:drawable="@drawable/clipbridge_icon_fg"
         android:gravity="center" />
 </layer-list>
