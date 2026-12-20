@@ -6,10 +6,10 @@
 // - Listens to the room; new clips from other devices are put on the clipboard (auto-copy)
 //   and/or shown as a notification with a Copy button.
 // - Shows a notification for each message forwarded from a phone (SMS, WhatsApp, ...).
-import { onSnapshot } from "firebase/firestore";
+import { onSnapshot, collection, doc, updateDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
 import {
-  C, withDefaults, openDb, clipsRef, sendText, registerDevice, decodeClips, newest,
-  messagesRef, decodeMessages, sourceLabel,
+  C, withDefaults, openDb, clipsRef, sendText, writeClip, registerDevice, decodeClips, newest,
+  messagesRef, repliesRef, decodeMessages, decodeReplies, queueReply, sourceLabel,
 } from "./core.js";
 
 const POLL_MS = 1000;
@@ -17,11 +17,14 @@ const HEARTBEAT_MS = 15 * 60 * 1000;
 const box = document.getElementById("clip");
 
 let settings = null;
-let session = null; // { db, close, cipher, unsubscribe, cache, clips, heartbeat }
+let session = null;
 let lastLocalHash = null;    // hash of the clipboard text we last saw/sent/wrote
 let lastIncomingHash = null; // contentHash of the newest clip we've handled
+let idleState = "active";
 let pollTimer = null;
 let busy = false;
+let settingsQueue = Promise.resolve();
+const uiPorts = new Map(); // Port -> Set<string> of image keys ("id:contentHash") already sent
 
 function readClipboardText() {
   box.value = "";
@@ -40,6 +43,31 @@ function toBackground(msg) {
   return chrome.runtime.sendMessage({ target: "background", ...msg }).catch(() => {});
 }
 
+function syncPolling() {
+  const shouldPoll = idleState === "active" && !!session && !!settings?.autoSend;
+  if (shouldPoll && !pollTimer) {
+    pollTimer = setInterval(poll, POLL_MS);
+  } else if (!shouldPoll && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function setIdleState(next) {
+  const normalized = next || "active";
+  const wasPaused = idleState !== "active";
+  idleState = normalized;
+  syncPolling();
+  if (wasPaused && idleState === "active" && session && settings?.autoSend) poll();
+}
+
+function enqueueSettings(raw) {
+  settingsQueue = settingsQueue
+    .then(() => applySettings(raw))
+    .catch((err) => console.warn("ClipBridge settings error", err));
+  return settingsQueue;
+}
+
 async function applySettings(raw) {
   const next = withDefaults(raw);
   if (!raw?.deviceId || !raw?.deviceName) {
@@ -51,40 +79,180 @@ async function applySettings(raw) {
   settings = next;
   if (roomChanged) await openRoom();
   else if (nameChanged && session) registerDevice(session.db, settings, session.cipher).catch(() => {});
+  syncPolling();
   toBackground({ type: "badge", text: settings.roomKey ? "" : "!", color: "#d33" });
 }
 
+// ---------- UI port streaming ----------
+
+function postToPort(port, msg) {
+  try {
+    port.postMessage(msg);
+  } catch {
+    uiPorts.delete(port);
+    if (uiPorts.size === 0 && session) closeUiListeners(session);
+  }
+}
+
+function serializeClipsForPort(s, sentImages) {
+  const keepImages = new Set();
+  const out = s.clips.map((clip) => {
+    if (clip.kind !== "image") return clip;
+    const key = `${clip.id}:${clip.contentHash}`;
+    keepImages.add(key);
+    const { bytes: _bytes, ...rest } = clip;
+    if (sentImages.has(key)) return rest;
+    let bytesBase64 = s.imageB64.get(key);
+    if (!bytesBase64) {
+      bytesBase64 = C.toBase64(clip.bytes);
+      s.imageB64.set(key, bytesBase64);
+    }
+    sentImages.add(key);
+    return { ...rest, bytesBase64 };
+  });
+  for (const key of sentImages) if (!keepImages.has(key)) sentImages.delete(key);
+  return out;
+}
+
+function pruneImageB64(s) {
+  const keep = new Set();
+  for (const c of s.clips) {
+    if (c.kind === "image") keep.add(`${c.id}:${c.contentHash}`);
+  }
+  for (const key of s.imageB64.keys()) if (!keep.has(key)) s.imageB64.delete(key);
+}
+
+function serializeMessages(messages) {
+  return messages.map((m) => ({ ...m, sourceLabel: sourceLabel(m) }));
+}
+
+function broadcast(msg) {
+  for (const port of [...uiPorts.keys()]) postToPort(port, msg);
+}
+
+function broadcastClips(s) {
+  for (const [port, sentImages] of [...uiPorts.entries()]) {
+    postToPort(port, { type: "clips", clips: serializeClipsForPort(s, sentImages) });
+  }
+}
+
+function sendStateToPort(port, sentImages) {
+  sentImages.clear();
+  if (!session) {
+    postToPort(port, { type: "state", roomKey: null, clips: [], messages: [], replies: [], devices: [] });
+    return;
+  }
+  postToPort(port, {
+    type: "state",
+    roomKey: session.cipher.roomKey,
+    clips: serializeClipsForPort(session, sentImages),
+    messages: serializeMessages(session.messages),
+    replies: session.replies,
+    devices: session.devices,
+  });
+}
+
+function broadcastState() {
+  for (const [port, sentImages] of [...uiPorts.entries()]) sendStateToPort(port, sentImages);
+}
+
+function openUiListeners(s) {
+  if (s.unsubscribeReplies || s.unsubscribeDevices) return;
+  s.replyCache = new Map();
+  s.unsubscribeReplies = onSnapshot(repliesRef(s.db, s.cipher.roomKey), async (snap) => {
+    if (s !== session || uiPorts.size === 0) return;
+    s.replies = await decodeReplies(snap, s.cipher, s.replyCache);
+    if (s !== session || uiPorts.size === 0) return;
+    broadcast({ type: "replies", replies: s.replies });
+  }, (err) => console.warn("ClipBridge replies error", err));
+  s.unsubscribeDevices = onSnapshot(collection(s.db, "syncRooms", s.cipher.roomKey, "devices"), (snap) => {
+    if (s !== session || uiPorts.size === 0) return;
+    s.devices = snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        deviceName: data.deviceName || "",
+        backgroundMode: data.backgroundMode || "",
+        lastSeenAtMs: data.lastSeenAt?.toMillis ? data.lastSeenAt.toMillis() : 0,
+      };
+    });
+    broadcast({ type: "devices", devices: s.devices });
+  }, (err) => console.warn("ClipBridge devices error", err));
+}
+
+function closeUiListeners(s) {
+  s.unsubscribeReplies?.();
+  s.unsubscribeReplies = null;
+  s.unsubscribeDevices?.();
+  s.unsubscribeDevices = null;
+  s.replyCache?.clear();
+  s.replies = [];
+  s.devices = [];
+}
+
+// ---------- room lifecycle ----------
+
 async function closeRoom() {
   if (!session) return;
-  session.unsubscribe?.();
-  session.unsubscribeMessages?.();
-  clearInterval(session.heartbeat);
-  await session.close();
+  const old = session;
   session = null;
+  old.unsubscribe?.();
+  old.unsubscribeMessages?.();
+  closeUiListeners(old);
+  old.cache?.clear();
+  old.messageCache?.clear();
+  old.imageB64?.clear();
+  clearInterval(old.heartbeat);
+  syncPolling();
+  await old.close();
 }
 
 async function openRoom() {
   await closeRoom();
-  if (!settings.roomKey || !settings.masterHex) return;
+  if (!settings.roomKey || !settings.masterHex) {
+    broadcastState();
+    return;
+  }
   const cipher = await C.createCipher(settings);
   const { db, close } = openDb(settings);
-  const s = { db, close, cipher, cache: new Map(), clips: [], initial: true };
+  const s = {
+    db, close, cipher,
+    cache: new Map(), clips: [], imageB64: new Map(),
+    messageCache: new Map(), messages: [], notifiedMessages: null,
+    replyCache: new Map(), replies: [],
+    devices: [],
+    initial: true,
+    unsubscribe: null, unsubscribeMessages: null,
+    unsubscribeReplies: null, unsubscribeDevices: null,
+    heartbeat: null,
+  };
   session = s;
   // Don't send whatever was already on the clipboard before the extension started.
   lastLocalHash = await C.sha256Hex(readClipboardText());
-  s.unsubscribe = onSnapshot(clipsRef(db, cipher.roomKey), (snap) => onClips(s, snap), (err) => console.warn("ClipBridge sync error", err));
-  s.messageCache = new Map();
-  s.notifiedMessages = null; // ids already present, filled by the first snapshot
-  s.unsubscribeMessages = onSnapshot(messagesRef(db, cipher.roomKey), (snap) => onMessages(s, snap),
-    (err) => console.warn("ClipBridge message sync error", err));
+  if (s !== session) return;
+  s.unsubscribe = onSnapshot(clipsRef(db, cipher.roomKey), (snap) => onClips(s, snap), (err) => {
+    console.warn("ClipBridge sync error", err);
+    if (s === session && uiPorts.size > 0) broadcast({ type: "error", message: `Sync error: ${err.message}` });
+  });
+  s.unsubscribeMessages = onSnapshot(messagesRef(db, cipher.roomKey), (snap) => onMessages(s, snap), (err) => {
+    console.warn("ClipBridge message sync error", err);
+    if (s === session && uiPorts.size > 0) broadcast({ type: "error", message: `Message sync error: ${err.message}` });
+  });
+  if (uiPorts.size > 0) openUiListeners(s);
   const beat = () => registerDevice(db, settings, cipher).catch((e) => console.warn("heartbeat", e));
   beat();
   s.heartbeat = setInterval(beat, HEARTBEAT_MS);
+  syncPolling();
+  broadcastState();
 }
 
 async function onClips(s, snap) {
   if (s !== session) return;
-  s.clips = await decodeClips(snap, s.cipher, s.cache);
+  const clips = await decodeClips(snap, s.cipher, s.cache);
+  if (s !== session) return;
+  s.clips = clips;
+  pruneImageB64(s);
+  if (uiPorts.size > 0) broadcastClips(s);
   const latest = newest(s.clips);
   if (s.initial) {
     s.initial = false;
@@ -106,6 +274,8 @@ async function onMessages(s, snap) {
   if (s !== session) return;
   const messages = await decodeMessages(snap, s.cipher, s.messageCache);
   if (s !== session) return;
+  s.messages = messages;
+  if (uiPorts.size > 0) broadcast({ type: "messages", messages: serializeMessages(messages) });
   if (!s.notifiedMessages) {
     s.notifiedMessages = new Set(messages.map((m) => m.id));
     return;
@@ -160,7 +330,7 @@ async function thumbnail(bytes) {
 }
 
 async function poll() {
-  if (busy || !session || !settings.autoSend) return;
+  if (busy || idleState !== "active" || !session || !settings?.autoSend) return;
   busy = true;
   try {
     const text = readClipboardText();
@@ -180,18 +350,81 @@ async function poll() {
   }
 }
 
-chrome.runtime.onMessage.addListener((msg) => {
+// ---------- UI RPC actions ----------
+
+async function handleAction(msg) {
+  if (msg.type === "settings") {
+    await enqueueSettings(msg.settings);
+    return { ok: true };
+  }
+  if (!session) throw new Error("Not paired yet");
+  if (msg.type === "send-text") {
+    const sent = await sendText(session.db, settings, session.cipher, msg.text);
+    return { ok: true, sent: !!sent };
+  }
+  if (msg.type === "send-image") {
+    const bytes = C.fromBase64(msg.bytesBase64);
+    await writeClip(session.db, settings, session.cipher, await session.cipher.encryptBytes(bytes), await session.cipher.contentHash(bytes));
+    return { ok: true };
+  }
+  if (msg.type === "pin-clip") {
+    await updateDoc(doc(session.db, "syncRooms", session.cipher.roomKey, "clips", msg.clipId), {
+      pinned: !!msg.pinned,
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true };
+  }
+  if (msg.type === "delete-clip") {
+    await deleteDoc(doc(session.db, "syncRooms", session.cipher.roomKey, "clips", msg.clipId));
+    return { ok: true };
+  }
+  if (msg.type === "queue-reply") {
+    const sent = await queueReply(session.db, settings, session.cipher, { id: msg.messageId, sourceDeviceId: msg.sourceDeviceId }, msg.text);
+    return { ok: true, sent: !!sent };
+  }
+  if (msg.type === "unpair") {
+    await deleteDoc(doc(session.db, "syncRooms", session.cipher.roomKey, "devices", settings.deviceId)).catch(() => {});
+    return { ok: true };
+  }
+  return { ok: false, error: `Unknown action: ${msg.type}` };
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "popup") return;
+  const sentImages = new Set();
+  uiPorts.set(port, sentImages);
+  if (uiPorts.size === 1 && session) openUiListeners(session);
+  sendStateToPort(port, sentImages);
+  port.onDisconnect.addListener(() => {
+    uiPorts.delete(port);
+    if (uiPorts.size === 0 && session) closeUiListeners(session);
+  });
+});
+
+const ASYNC_ACTIONS = new Set(["settings", "send-text", "send-image", "pin-clip", "delete-clip", "queue-reply", "unpair"]);
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.target !== "offscreen") return;
-  if (msg.type === "settings") applySettings(msg.settings);
+  if (msg.type === "idle-state") {
+    setIdleState(msg.state);
+    return;
+  }
   if (msg.type === "copy-clip" && session) {
     const clip = session.clips.find((c) => c.id === msg.clipId);
     if (clip?.kind === "text" && writeClipboardText(clip.text)) {
       C.sha256Hex(clip.text).then((h) => { lastLocalHash = h; });
     }
+    return;
+  }
+  if (ASYNC_ACTIONS.has(msg.type)) {
+    handleAction(msg).then(sendResponse, (err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
   }
 });
 
-pollTimer = setInterval(poll, POLL_MS);
 chrome.runtime.sendMessage({ target: "background", type: "engine-ready" })
-  .then((res) => applySettings(res?.settings || {}))
+  .then((res) => {
+    idleState = res?.idleState || "active";
+    return enqueueSettings(res?.settings || {});
+  })
   .catch((err) => console.warn("ClipBridge engine couldn't get settings", err));

@@ -1,20 +1,18 @@
-// The ClipBridge popup: pairing, history, sending, settings. Background syncing happens in
-// offscreen.js, so it keeps working when this popup is closed.
-import { onSnapshot, collection, doc, updateDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
+// The ClipBridge popup: pairing, history, sending, settings. Background syncing and the single
+// Firestore connection live in offscreen.js; this page connects to it over a runtime port.
 import qrcode from "./vendor/qrcode.mjs";
-import {
-  C, withDefaults, openDb, clipsRef, sendText, writeClip, decodeClips,
-  messagesRef, repliesRef, decodeMessages, decodeReplies, queueReply, sourceLabel,
-} from "./core.js";
+import * as C from "./crypto.js";
+import { withDefaults } from "./settings.js";
 import { encodeImage, toPngBlob } from "./images.js";
 
 const $ = (id) => document.getElementById(id);
 const state = {
-  settings: null, db: null, cipher: null, clips: [], devices: [], cache: new Map(), filter: "all", search: "",
-  messages: [], replies: [], messageCache: new Map(), replyCache: new Map(),
+  settings: null, paired: false, port: null, clips: [], devices: [], filter: "all", search: "",
+  messages: [], replies: [],
   replyOpen: new Set(),    // message ids with the inline reply box open
   replyDrafts: new Map(),  // message id -> text typed so far
 };
+let roomToken = 0;
 
 if (new URLSearchParams(location.search).has("tab")) {
   document.documentElement.classList.add("tab");
@@ -25,6 +23,12 @@ if (new URLSearchParams(location.search).has("tab")) {
 async function saveSettings(patch) {
   state.settings = { ...state.settings, ...patch };
   await chrome.storage.local.set({ settings: state.settings });
+}
+
+async function sendToEngine(msg) {
+  const res = await chrome.runtime.sendMessage({ target: "offscreen", ...msg });
+  if (!res?.ok) throw new Error(res?.error || "Sync engine unavailable");
+  return res;
 }
 
 function show(view) {
@@ -66,34 +70,89 @@ async function joinCode(raw) {
   try {
     const { roomKey, masterHex } = await C.deriveRoom(normalized);
     await saveSettings({ code: C.formatDisplay(normalized), roomKey, masterHex });
-    await enterRoom();
+    await enterRoom(true);
   } finally {
     $("pair-join").disabled = $("pair-create").disabled = false;
     $("pair-join").textContent = "Join";
   }
 }
 
-async function enterRoom() {
-  state.cipher = await C.createCipher(state.settings);
-  const { db } = openDb(state.settings);
-  state.db = db;
+function leaveRoom() {
+  roomToken++;
+  if (state.port) {
+    const port = state.port;
+    state.port = null;
+    port.disconnect();
+  }
+  state.paired = false;
+  state.clips = [];
+  state.messages = [];
+  state.replies = [];
+  state.devices = [];
+  clearImageUrls();
+}
+
+function deserializeClips(rawClips) {
+  const prevByKey = new Map();
+  for (const c of state.clips) {
+    if (c.kind === "image" && c.bytes) prevByKey.set(`${c.id}:${c.contentHash}`, c.bytes);
+  }
+  return rawClips.flatMap((clip) => {
+    if (clip.kind !== "image") return [clip];
+    const key = `${clip.id}:${clip.contentHash}`;
+    if (clip.bytesBase64) {
+      const { bytesBase64, ...rest } = clip;
+      return [{ ...rest, bytes: C.fromBase64(bytesBase64) }];
+    }
+    const bytes = prevByKey.get(key);
+    return bytes ? [{ ...clip, bytes }] : [];
+  });
+}
+
+async function enterRoom(pushSettings = false) {
+  leaveRoom();
+  const token = roomToken;
+  state.paired = true;
   $("show-qr").textContent = `▦ ${state.settings.code}`;
   show("view-main");
-  onSnapshot(clipsRef(db, state.cipher.roomKey), async (snap) => {
-    state.clips = await decodeClips(snap, state.cipher, state.cache);
-    renderClips();
-  }, (err) => toast(`Sync error: ${err.message}`));
-  onSnapshot(messagesRef(db, state.cipher.roomKey), async (snap) => {
-    state.messages = await decodeMessages(snap, state.cipher, state.messageCache);
-    renderClips();
-  }, (err) => toast(`Message sync error: ${err.message}`));
-  onSnapshot(repliesRef(db, state.cipher.roomKey), async (snap) => {
-    state.replies = await decodeReplies(snap, state.cipher, state.replyCache);
-    renderClips();
-  }, (err) => console.warn("ClipBridge replies error", err));
-  onSnapshot(collection(db, "syncRooms", state.cipher.roomKey, "devices"), (snap) => {
-    state.devices = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-    renderDevices();
+  await chrome.runtime.sendMessage({ target: "background", type: "ensure-offscreen" }).catch(() => {});
+  if (token !== roomToken) return;
+  if (pushSettings) {
+    await sendToEngine({ type: "settings", settings: state.settings }).catch((err) => toast(`Sync error: ${err.message}`));
+    if (token !== roomToken) return;
+  }
+  const port = chrome.runtime.connect({ name: "popup" });
+  state.port = port;
+  port.onMessage.addListener((msg) => {
+    if (state.port !== port) return;
+    if (msg.type === "state") {
+      if (msg.roomKey && msg.roomKey !== state.settings.roomKey) return;
+      state.clips = deserializeClips(msg.clips || []);
+      state.messages = msg.messages || [];
+      state.replies = msg.replies || [];
+      state.devices = msg.devices || [];
+      pruneImageUrls();
+      renderClips();
+      renderDevices();
+    } else if (msg.type === "clips") {
+      state.clips = deserializeClips(msg.clips || []);
+      pruneImageUrls();
+      renderClips();
+    } else if (msg.type === "messages") {
+      state.messages = msg.messages || [];
+      renderClips();
+    } else if (msg.type === "replies") {
+      state.replies = msg.replies || [];
+      renderClips();
+    } else if (msg.type === "devices") {
+      state.devices = msg.devices || [];
+      renderDevices();
+    } else if (msg.type === "error") {
+      toast(msg.message);
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    if (state.port === port) state.port = null;
   });
   $("compose-text").focus();
 }
@@ -111,7 +170,8 @@ function showQr() {
 
 async function send(text) {
   try {
-    if (await sendText(state.db, state.settings, state.cipher, text)) {
+    const res = await sendToEngine({ type: "send-text", text });
+    if (res.sent) {
       toast("Sent to your devices");
       return true;
     }
@@ -127,7 +187,7 @@ async function sendImage(blob) {
   try {
     const bytes = await encodeImage(blob);
     if (!bytes) return toast("That image is too large to send");
-    await writeClip(state.db, state.settings, state.cipher, await state.cipher.encryptBytes(bytes), await state.cipher.contentHash(bytes));
+    await sendToEngine({ type: "send-image", bytesBase64: C.toBase64(bytes) });
     toast("Image sent to your devices");
   } catch (err) {
     toast(`Couldn't send image: ${err.message}`);
@@ -162,10 +222,6 @@ async function copyClip(clip) {
   }
 }
 
-function clipDoc(clip) {
-  return doc(state.db, "syncRooms", state.cipher.roomKey, "clips", clip.id);
-}
-
 // ---------- wiring ----------
 
 function wire() {
@@ -186,13 +242,13 @@ function wire() {
   });
   // Pasting an image anywhere in the popup sends it.
   document.addEventListener("paste", async (e) => {
-    if (!state.cipher) return;
+    if (!state.paired) return;
     const image = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
     if (image) { e.preventDefault(); await sendImage(image.getAsFile()); }
   });
-  document.addEventListener("dragover", (e) => { if (state.cipher) e.preventDefault(); });
+  document.addEventListener("dragover", (e) => { if (state.paired) e.preventDefault(); });
   document.addEventListener("drop", async (e) => {
-    if (!state.cipher) return;
+    if (!state.paired) return;
     e.preventDefault();
     const file = [...(e.dataTransfer?.files || [])].find((f) => f.type.startsWith("image/"));
     if (file) await sendImage(file);
@@ -219,9 +275,13 @@ function wire() {
   $("settings-done").addEventListener("click", () => show("view-main"));
   $("unpair").addEventListener("click", async () => {
     if (!confirm("Unpair this computer? Your clips stay on your phones.")) return;
-    await deleteDoc(doc(state.db, "syncRooms", state.cipher.roomKey, "devices", state.settings.deviceId)).catch(() => {});
+    await sendToEngine({ type: "unpair" }).catch(() => {});
+    leaveRoom();
     await saveSettings({ code: undefined, roomKey: undefined, masterHex: undefined });
     location.reload();
+  });
+  window.addEventListener("pagehide", (e) => {
+    if (!e.persisted) leaveRoom();
   });
 }
 
@@ -255,8 +315,30 @@ function imageUrl(clip) {
   return imageUrls.get(key);
 }
 
+function pruneImageUrls() {
+  const keep = new Set();
+  for (const c of state.clips) {
+    if (c.kind === "image") keep.add(`${c.id}:${c.contentHash}`);
+  }
+  for (const [key, url] of imageUrls) {
+    if (!keep.has(key)) {
+      URL.revokeObjectURL(url);
+      imageUrls.delete(key);
+    }
+  }
+}
+
+function clearImageUrls() {
+  for (const url of imageUrls.values()) URL.revokeObjectURL(url);
+  imageUrls.clear();
+}
+
 function matchesSearch(text) {
   return !state.search || text.toLowerCase().includes(state.search);
+}
+
+function messageSourceLabel(message) {
+  return message.sourceLabel || message.appLabel || message.app || "App";
 }
 
 /** Clips and forwarded messages in one feed: pinned clips first, then newest first. */
@@ -271,7 +353,7 @@ function renderClips() {
     return matchesSearch(`${c.text || ""} ${c.sourceDeviceName || ""}`);
   });
   const messages = !showMessages || clipFilters.includes(state.filter) ? [] : state.messages.filter((m) =>
-    matchesSearch(`${m.text} ${m.title} ${m.sender} ${sourceLabel(m)}`));
+    matchesSearch(`${m.text} ${m.title} ${m.sender} ${messageSourceLabel(m)}`));
   const feed = [
     ...clips.map((c) => ({ pinned: c.pinned, at: c.updatedAt, node: () => renderClip(c) })),
     ...messages.map((m) => ({ pinned: false, at: m.postedAt, node: () => renderMessage(m) })),
@@ -301,10 +383,18 @@ async function sendReply(message, input) {
   if (!text.trim()) return;
   input.disabled = true;
   try {
-    if (await queueReply(state.db, state.settings, state.cipher, message, text)) {
+    const res = await sendToEngine({
+      type: "queue-reply",
+      messageId: message.id,
+      sourceDeviceId: message.sourceDeviceId,
+      text,
+    });
+    if (res.sent) {
       state.replyDrafts.delete(message.id);
       state.replyOpen.delete(message.id);
       renderClips();
+    } else {
+      input.disabled = false;
     }
   } catch (err) {
     toast(`Couldn't queue reply: ${err.message}`);
@@ -313,7 +403,7 @@ async function sendReply(message, input) {
 }
 
 function renderMessage(message) {
-  const label = sourceLabel(message);
+  const label = messageSourceLabel(message);
   const sourceClass = { SMS: "sms", WHATSAPP: "whatsapp" }[message.source] || "app";
   const item = el("li", { class: "clip message" });
   const replies = state.replies.filter((r) => r.messageId === message.id);
@@ -403,9 +493,13 @@ function renderClip(clip) {
       el("button", {
         type: "button",
         text: clip.pinned ? "Unpin" : "Pin",
-        onclick: () => updateDoc(clipDoc(clip), { pinned: !clip.pinned, updatedAt: serverTimestamp() }).catch((e) => toast(e.message)),
+        onclick: () => sendToEngine({ type: "pin-clip", clipId: clip.id, pinned: !clip.pinned }).catch((e) => toast(e.message)),
       }),
-      el("button", { type: "button", text: "Delete", onclick: () => deleteDoc(clipDoc(clip)).catch((e) => toast(e.message)) }),
+      el("button", {
+        type: "button",
+        text: "Delete",
+        onclick: () => sendToEngine({ type: "delete-clip", clipId: clip.id }).catch((e) => toast(e.message)),
+      }),
     ]),
   );
   return item;
@@ -413,12 +507,11 @@ function renderClip(clip) {
 
 function renderDevices() {
   const label = { STANDARD: "Foreground", SHIZUKU: "Shizuku", ADB: "ADB", WEB: "Web / Chrome" };
-  const millis = (t) => (t?.toMillis ? t.toMillis() : 0);
   $("devices").replaceChildren(...[...state.devices]
-    .sort((a, b) => millis(b.lastSeenAt) - millis(a.lastSeenAt))
+    .sort((a, b) => (b.lastSeenAtMs || 0) - (a.lastSeenAtMs || 0))
     .map((d) => el("li", {}, [
       el("span", { text: d.id === state.settings.deviceId ? `${d.deviceName} (this computer)` : d.deviceName }),
-      el("small", { text: `${label[d.backgroundMode] || d.backgroundMode} · seen ${relativeTime(millis(d.lastSeenAt))}` }),
+      el("small", { text: `${label[d.backgroundMode] || d.backgroundMode} · seen ${relativeTime(d.lastSeenAtMs || 0)}` }),
     ])));
 }
 
