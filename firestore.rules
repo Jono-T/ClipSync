@@ -108,6 +108,80 @@ service cloud.firestore {
       allow delete: if isValidRoomKey(roomKey) && isValidId(clipId);
     }
 
+    function isValidDeviceId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128;
+    }
+
+    // Forwarded phone messages. Everything readable (app, sender, text) is inside the
+    // end-to-end encrypted payload.
+    match /syncRooms/{roomKey}/messages/{messageId} {
+      allow get: if isValidRoomKey(roomKey) && isValidId(messageId);
+      allow list: if isValidRoomKey(roomKey);
+
+      allow create: if isValidRoomKey(roomKey) &&
+                       isValidId(messageId) &&
+                       incoming().keys().hasAll(['roomKey', 'payload', 'sourceDeviceId', 'canReply', 'createdAt']) &&
+                       incoming().keys().hasOnly(['roomKey', 'payload', 'sourceDeviceId', 'canReply', 'createdAt']) &&
+                       incoming().roomKey == roomKey &&
+                       incoming().payload is string &&
+                       incoming().payload.size() >= 1 &&
+                       incoming().payload.size() <= 40000 &&
+                       isValidDeviceId(incoming().sourceDeviceId) &&
+                       incoming().canReply is bool &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time;
+
+      // The phone marks a message unanswerable once its notification is gone.
+      allow update: if isValidRoomKey(roomKey) &&
+                       isValidId(messageId) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['canReply']) &&
+                       incoming().canReply is bool;
+
+      allow delete: if isValidRoomKey(roomKey) && isValidId(messageId);
+    }
+
+    // Replies queued in the Chrome extension. The target phone moves them
+    // QUEUED -> SENDING -> SENT or FAILED.
+    match /syncRooms/{roomKey}/replies/{replyId} {
+      allow get: if isValidRoomKey(roomKey) && isValidId(replyId);
+      allow list: if isValidRoomKey(roomKey);
+
+      allow create: if isValidRoomKey(roomKey) &&
+                       isValidId(replyId) &&
+                       incoming().keys().hasAll([
+                         'roomKey', 'messageId', 'targetDeviceId', 'sourceDeviceId',
+                         'payload', 'status', 'error', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'roomKey', 'messageId', 'targetDeviceId', 'sourceDeviceId',
+                         'payload', 'status', 'error', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().roomKey == roomKey &&
+                       isValidId(incoming().messageId) &&
+                       isValidDeviceId(incoming().targetDeviceId) &&
+                       isValidDeviceId(incoming().sourceDeviceId) &&
+                       incoming().payload is string &&
+                       incoming().payload.size() >= 1 &&
+                       incoming().payload.size() <= 20000 &&
+                       incoming().status == 'QUEUED' &&
+                       incoming().error == '' &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time;
+
+      allow update: if isValidRoomKey(roomKey) &&
+                       isValidId(replyId) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'error', 'updatedAt']) &&
+                       incoming().status in ['SENDING', 'SENT', 'FAILED'] &&
+                       incoming().error is string &&
+                       incoming().error.size() <= 200 &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time;
+
+      allow delete: if isValidRoomKey(roomKey) && isValidId(replyId);
+    }
+
     match /syncRooms/{roomKey}/devices/{deviceId} {
       allow get: if isValidRoomKey(roomKey) && isValidId(deviceId);
       allow list: if isValidRoomKey(roomKey);
