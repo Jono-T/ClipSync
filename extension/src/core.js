@@ -123,6 +123,107 @@ export async function decodeClips(snap, cipher, cache) {
   return clips;
 }
 
+// ---------- forwarded phone messages ----------
+
+export function messagesRef(db, roomKey) {
+  return collection(db, "syncRooms", roomKey, "messages");
+}
+
+export function repliesRef(db, roomKey) {
+  return collection(db, "syncRooms", roomKey, "replies");
+}
+
+/** Display name of a message's source app: "SMS", "WhatsApp", or the app's own name. */
+export function sourceLabel(message) {
+  if (message.source === "SMS") return "SMS";
+  if (message.source === "WHATSAPP") return "WhatsApp";
+  return message.appLabel || message.app || "App";
+}
+
+/** Decrypts a messages snapshot (same cache contract as decodeClips), newest first. */
+export async function decodeMessages(snap, cipher, cache) {
+  const messages = [];
+  const seen = new Set();
+  for (const d of snap.docs) {
+    seen.add(d.id);
+    const data = d.data({ serverTimestamps: "estimate" });
+    let cached = cache.get(d.id);
+    if (!cached || cached.payload !== data.payload) {
+      const plain = await cipher.decrypt(data.payload);
+      let value = null;
+      if (plain?.kind === "text") {
+        try { value = JSON.parse(plain.text); } catch { value = null; }
+      }
+      cached = { payload: data.payload, value };
+      cache.set(d.id, cached);
+    }
+    const v = cached.value;
+    if (!v || typeof v.text !== "string") continue;
+    messages.push({
+      id: d.id,
+      sourceDeviceId: data.sourceDeviceId,
+      canReply: !!data.canReply,
+      createdAt: millis(data.createdAt),
+      postedAt: Number(v.postedAt) || millis(data.createdAt),
+      app: String(v.app || ""),
+      appLabel: String(v.appLabel || ""),
+      source: String(v.source || "APP"),
+      title: String(v.title || ""),
+      sender: String(v.sender || ""),
+      isGroup: !!v.isGroup,
+      text: v.text,
+    });
+  }
+  for (const id of [...cache.keys()]) if (!seen.has(id)) cache.delete(id);
+  messages.sort((a, b) => b.postedAt - a.postedAt);
+  return messages;
+}
+
+/** Decrypts a replies snapshot: [{id, messageId, text, status, error, createdAt}]. */
+export async function decodeReplies(snap, cipher, cache) {
+  const replies = [];
+  const seen = new Set();
+  for (const d of snap.docs) {
+    seen.add(d.id);
+    const data = d.data({ serverTimestamps: "estimate" });
+    let cached = cache.get(d.id);
+    if (!cached || cached.payload !== data.payload) {
+      const plain = await cipher.decrypt(data.payload);
+      cached = { payload: data.payload, value: plain?.kind === "text" ? plain.text : null };
+      cache.set(d.id, cached);
+    }
+    replies.push({
+      id: d.id,
+      messageId: data.messageId,
+      text: cached.value ?? "",
+      status: data.status,
+      error: data.error || "",
+      createdAt: millis(data.createdAt),
+    });
+  }
+  for (const id of [...cache.keys()]) if (!seen.has(id)) cache.delete(id);
+  replies.sort((a, b) => a.createdAt - b.createdAt);
+  return replies;
+}
+
+/** Queues a reply; the phone that forwarded the message sends it through the notification. */
+export async function queueReply(db, settings, cipher, message, raw) {
+  const text = C.truncateUtf8(raw.trim(), 4000);
+  if (!text) return null;
+  await setDoc(doc(repliesRef(db, cipher.roomKey)), {
+    roomKey: cipher.roomKey,
+    messageId: message.id,
+    targetDeviceId: message.sourceDeviceId,
+    sourceDeviceId: settings.deviceId,
+    payload: await cipher.encryptText(text),
+    status: "QUEUED",
+    error: "",
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  return text;
+}
+
 export function newest(clips) {
   return clips.reduce((best, c) => (!best || c.updatedAt > best.updatedAt ? c : best), null);
 }

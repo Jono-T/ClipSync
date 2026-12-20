@@ -5,8 +5,12 @@
 // - Every second, reads the clipboard and sends new text to the room (if auto-send is on).
 // - Listens to the room; new clips from other devices are put on the clipboard (auto-copy)
 //   and/or shown as a notification with a Copy button.
+// - Shows a notification for each message forwarded from a phone (SMS, WhatsApp, ...).
 import { onSnapshot } from "firebase/firestore";
-import { C, withDefaults, openDb, clipsRef, sendText, registerDevice, decodeClips, newest } from "./core.js";
+import {
+  C, withDefaults, openDb, clipsRef, sendText, registerDevice, decodeClips, newest,
+  messagesRef, decodeMessages, sourceLabel,
+} from "./core.js";
 
 const POLL_MS = 1000;
 const HEARTBEAT_MS = 15 * 60 * 1000;
@@ -53,6 +57,7 @@ async function applySettings(raw) {
 async function closeRoom() {
   if (!session) return;
   session.unsubscribe?.();
+  session.unsubscribeMessages?.();
   clearInterval(session.heartbeat);
   await session.close();
   session = null;
@@ -68,6 +73,10 @@ async function openRoom() {
   // Don't send whatever was already on the clipboard before the extension started.
   lastLocalHash = await C.sha256Hex(readClipboardText());
   s.unsubscribe = onSnapshot(clipsRef(db, cipher.roomKey), (snap) => onClips(s, snap), (err) => console.warn("ClipBridge sync error", err));
+  s.messageCache = new Map();
+  s.notifiedMessages = null; // ids already present, filled by the first snapshot
+  s.unsubscribeMessages = onSnapshot(messagesRef(db, cipher.roomKey), (snap) => onMessages(s, snap),
+    (err) => console.warn("ClipBridge message sync error", err));
   const beat = () => registerDevice(db, settings, cipher).catch((e) => console.warn("heartbeat", e));
   beat();
   s.heartbeat = setInterval(beat, HEARTBEAT_MS);
@@ -91,6 +100,29 @@ async function onClips(s, snap) {
     if (copied) lastLocalHash = await C.sha256Hex(latest.text);
   }
   if (settings.notify) await notify(latest, copied);
+}
+
+async function onMessages(s, snap) {
+  if (s !== session) return;
+  const messages = await decodeMessages(snap, s.cipher, s.messageCache);
+  if (s !== session) return;
+  if (!s.notifiedMessages) {
+    s.notifiedMessages = new Set(messages.map((m) => m.id));
+    return;
+  }
+  for (const m of messages) {
+    if (s.notifiedMessages.has(m.id)) continue;
+    s.notifiedMessages.add(m.id);
+    // Only fresh ones: a phone catching up after being offline shouldn't flood the screen.
+    if (!settings.notify || Date.now() - m.postedAt > 10 * 60 * 1000) continue;
+    toBackground({
+      type: "notify",
+      clipId: `msg:${m.id}`,
+      title: `${sourceLabel(m)} · ${m.title || sourceLabel(m)}`,
+      message: (m.isGroup && m.sender ? `${m.sender}: ${m.text}` : m.text).slice(0, 300),
+      canCopy: false,
+    });
+  }
 }
 
 async function notify(clip, copied) {
