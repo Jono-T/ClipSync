@@ -53,9 +53,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "notify") {
     const buttons = msg.canCopy ? [{ title: "Copy" }] : [];
-    // Message notifications arrive with clipId "msg:<id>" and get the id "msg:<id>".
-    const id = String(msg.clipId).startsWith("msg:") ? msg.clipId : `clip:${msg.clipId}`;
-    chrome.notifications.create(id, {
+    chrome.notifications.create(`clip:${msg.clipId}`, {
       type: msg.imageUrl ? "image" : "basic",
       iconUrl: "icons/icon128.png",
       imageUrl: msg.imageUrl,
@@ -72,12 +70,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 function copyFromNotification(notificationId) {
-  if (notificationId.startsWith("msg:")) {
-    // Open the feed in a tab so the message can be answered.
-    chrome.tabs.create({ url: chrome.runtime.getURL("popup.html?tab=1") });
-    chrome.notifications.clear(notificationId);
-    return;
-  }
   if (!notificationId.startsWith("clip:")) return;
   chrome.runtime.sendMessage({ target: "offscreen", type: "copy-clip", clipId: notificationId.slice(5) }).catch(() => {});
   chrome.notifications.clear(notificationId);

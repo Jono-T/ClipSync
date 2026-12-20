@@ -358,22 +358,6 @@ class MainViewModel(
         }
     }
 
-    fun setForwardSms(enabled: Boolean) {
-        viewModelScope.launch { preferences.setForwardSms(enabled) }
-    }
-
-    fun setForwardWhatsApp(enabled: Boolean) {
-        viewModelScope.launch { preferences.setForwardWhatsApp(enabled) }
-    }
-
-    fun setAllowReplies(enabled: Boolean) {
-        viewModelScope.launch { preferences.setAllowReplies(enabled) }
-    }
-
-    fun setForwardOtherApp(packageName: String, enabled: Boolean) {
-        viewModelScope.launch { preferences.setForwardOtherApp(packageName, enabled) }
-    }
-
     fun setAutoCopyIncoming(enabled: Boolean) {
         viewModelScope.launch {
             preferences.setAutoCopyIncoming(enabled)

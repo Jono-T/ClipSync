@@ -83,18 +83,6 @@
                 android:value="Keeps the clipboard in sync with the user's paired devices in real time while the app is closed." />
         </service>
 
-        <!-- Forwards message notifications to the Chrome extension and fires their quick-reply
-             actions for replies sent from it. Turned on in Settings > Notification access. -->
-        <service
-            android:name=".sync.MessageListenerService"
-            android:exported="false"
-            android:label="@string/message_listener_label"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
-
         <receiver
             android:name=".sync.SyncBootReceiver"
             android:exported="true">
