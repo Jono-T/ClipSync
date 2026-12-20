@@ -13,11 +13,6 @@ checked against the same test vectors (`node --test extension/src/crypto.test.mj
 - **Popup:** pair with a code or create one and show its QR code for the phone to scan, browse and search the
   history (text and images), copy, pin, delete, send text, send an image, or send whatever is on the clipboard.
   ⤢ opens it in a tab, where you can also drag images in.
-- **Messages from your phone.** SMS, WhatsApp and any other apps you pick on the phone (Shizuku tab →
-  Message Forwarding) show up in the same feed with a source badge, the sender or group, the text and the time,
-  plus a notification. Click **Reply**, type, and press Enter: the phone sends it through the notification's own
-  reply button, and the card shows Sending… → Sent, or Failed (for example when the notification was already
-  dismissed on the phone). Messages are end-to-end encrypted like clips and deleted after 3 days.
 - Shows up in the phones' Devices list as "Web / Chrome".
 
 ## Chrome's limits

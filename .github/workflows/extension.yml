@@ -24,8 +24,6 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run build
-      - name: Message feed tests
-        run: node --test extension/src/messages.test.mjs
       # Download this artifact, unzip it, and load the folder in chrome://extensions (Developer mode → Load unpacked).
       - uses: actions/upload-artifact@v4
         with:

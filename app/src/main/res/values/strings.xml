@@ -22,6 +22,5 @@
     <string name="incoming_image_text">Image</string>
     <string name="incoming_hidden_text">One-time code</string>
     <string name="incoming_copy_action">Copy</string>
-    <string name="message_listener_label">ClipBridge message forwarding</string>
     <string name="share_target_label">Send to paired devices</string>
 </resources>
