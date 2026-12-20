@@ -1,0 +1,32 @@
+name: Chrome extension
+
+on:
+  pull_request:
+    paths: ["extension/**", ".github/workflows/extension.yml"]
+  push:
+    branches: [main]
+    paths: ["extension/**", ".github/workflows/extension.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Crypto tests
+        run: node --test extension/src/crypto.test.mjs
+      - name: Build
+        working-directory: extension
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      # Download this artifact, unzip it, and load the folder in chrome://extensions (Developer mode → Load unpacked).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipbridge-chrome-extension
+          path: extension/dist/
+          retention-days: 30

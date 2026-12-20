@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ClipBridge</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><img src="icons/icon32.png" alt=""> ClipBridge</div>
+    <div class="top-actions">
+      <button id="show-qr" class="chip" type="button" title="Show pairing QR code" hidden></button>
+      <button id="open-settings" class="chip ghost" type="button" title="Settings" hidden>⚙</button>
+      <button id="open-tab" class="chip ghost" type="button" title="Open in a tab">⤢</button>
+    </div>
+  </header>
+
+  <section id="view-pair" hidden>
+    <h1>Pair with your phone</h1>
+    <p>Enter the pairing code from ClipBridge on your phone (Pair tab).</p>
+    <form id="pair-form" autocomplete="off">
+      <input id="pair-code" class="mono" type="text" placeholder="K7M9-P4X2" maxlength="24">
+      <p id="pair-error" class="error" hidden></p>
+      <button id="pair-join" class="primary wide" type="submit">Join</button>
+    </form>
+    <div class="divider"><span>or</span></div>
+    <button id="pair-create" class="wide" type="button">Create a new code</button>
+    <p class="hint">Then scan its QR code with the phone app.</p>
+  </section>
+
+  <section id="view-main" hidden>
+    <div class="composer">
+      <textarea id="compose-text" rows="2" placeholder="Type text to send · Ctrl+Enter"></textarea>
+      <div class="row">
+        <button id="send-text" class="primary" type="button">Send</button>
+        <button id="paste-send" type="button" title="Send what's on your clipboard, text or image">Send clipboard</button>
+        <label class="button" for="image-input">Image</label>
+        <input id="image-input" type="file" accept="image/*" hidden>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input id="search" type="search" placeholder="Search…">
+      <select id="filter" aria-label="Filter">
+        <option value="all">All</option>
+        <option value="pinned">Pinned</option>
+        <option value="URL">Links</option>
+        <option value="CODE">Code</option>
+        <option value="image">Images</option>
+      </select>
+    </div>
+    <ul id="clips" class="clips"></ul>
+    <p id="empty" class="empty" hidden>No clips yet. Copy something here or on your phone.</p>
+  </section>
+
+  <section id="view-settings" hidden>
+    <h1>Settings</h1>
+    <label class="switch"><input id="opt-autosend" type="checkbox"> <span><b>Send what I copy</b><br><small>Anything you copy in Chrome or other apps on this computer goes to your phones.</small></span></label>
+    <label class="switch"><input id="opt-autocopy" type="checkbox"> <span><b>Auto-copy incoming</b><br><small>Text from your phones lands on this computer's clipboard.</small></span></label>
+    <label class="switch"><input id="opt-notify" type="checkbox"> <span><b>Notifications</b><br><small>Show incoming clips, with a Copy button when auto-copy is off.</small></span></label>
+    <label for="device-name">This computer's name</label>
+    <input id="device-name" type="text" maxlength="100">
+    <h2>Devices</h2>
+    <ul id="devices" class="devices"></ul>
+    <div class="row">
+      <button id="settings-done" class="primary" type="button">Done</button>
+      <span class="spacer"></span>
+      <button id="unpair" class="danger" type="button">Unpair</button>
+    </div>
+  </section>
+
+  <dialog id="qr-dialog">
+    <h2>Scan with ClipBridge</h2>
+    <p>Phone: Pair tab → <b>Scan QR Code</b></p>
+    <img id="qr-image" alt="Pairing QR code">
+    <p id="qr-code" class="mono big"></p>
+    <form method="dialog"><button class="primary">Done</button></form>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
