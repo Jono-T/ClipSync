@@ -1,5 +1,5 @@
 // Image helpers, same behaviour as the Android app.
-import { C } from "./core.js";
+import * as C from "./crypto.js";
 
 /** JPEG (WebP if transparent), at most 2048 px and 600 KB. Null if it can't fit. */
 export async function encodeImage(blob) {
