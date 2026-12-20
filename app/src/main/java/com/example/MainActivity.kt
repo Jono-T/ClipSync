@@ -430,6 +430,10 @@ fun ClipBridgeMainShell(
                             },
                             onToggleAutoCopyIncoming = viewModel::setAutoCopyIncoming,
                             onToggleNotifyIncoming = viewModel::setNotifyIncoming,
+                            onToggleForwardSms = viewModel::setForwardSms,
+                            onToggleForwardWhatsApp = viewModel::setForwardWhatsApp,
+                            onToggleAllowReplies = viewModel::setAllowReplies,
+                            onToggleForwardOtherApp = viewModel::setForwardOtherApp,
                             onLeavePairingRoom = {
                                 scope.launch {
                                     viewModel.leavePairingRoom(context)
