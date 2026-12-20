@@ -1,0 +1,13 @@
+{
+  "name": "clipbridge-extension",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "firebase": "12.7.0"
+  }
+}
