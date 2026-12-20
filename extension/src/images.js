@@ -1,4 +1,4 @@
-// Image helpers, same behaviour as the Android app and the web companion.
+// Image helpers, same behaviour as the Android app.
 import { C } from "./core.js";
 
 /** JPEG (WebP if transparent), at most 2048 px and 600 KB. Null if it can't fit. */

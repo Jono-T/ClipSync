@@ -1,5 +1,5 @@
 // End-to-end encryption for ClipBridge rooms. A byte-for-byte port of the Android app's
-// RoomCrypto.kt, so the web companion and the phones can read each other's clips:
+// RoomCrypto.kt, so the Chrome extension and the phones can read each other's clips:
 //
 //   master  = PBKDF2-HMAC-SHA256(code, "clipbridge_e2e_v2", 300k iterations)
 //   roomKey = HMAC(master, "room-id")   -> Firestore path

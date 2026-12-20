@@ -2,10 +2,10 @@ name: Chrome extension
 
 on:
   pull_request:
-    paths: ["extension/**", "web/crypto.js", "web/config.js", "web/vendor/**", ".github/workflows/extension.yml"]
+    paths: ["extension/**", ".github/workflows/extension.yml"]
   push:
     branches: [main]
-    paths: ["extension/**", "web/crypto.js", "web/config.js", "web/vendor/**", ".github/workflows/extension.yml"]
+    paths: ["extension/**", ".github/workflows/extension.yml"]
   workflow_dispatch:
 
 jobs:
@@ -17,6 +17,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Crypto tests
+        run: node --test extension/src/crypto.test.mjs
       - name: Build
         working-directory: extension
         run: |

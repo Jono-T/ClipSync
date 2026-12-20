@@ -1,7 +1,7 @@
 // The ClipBridge popup: pairing, history, sending, settings. Background syncing happens in
 // offscreen.js, so it keeps working when this popup is closed.
 import { onSnapshot, collection, doc, updateDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
-import qrcode from "../../web/vendor/qrcode.mjs";
+import qrcode from "./vendor/qrcode.mjs";
 import { C, withDefaults, openDb, clipsRef, sendText, writeClip, decodeClips } from "./core.js";
 import { encodeImage, toPngBlob } from "./images.js";
 

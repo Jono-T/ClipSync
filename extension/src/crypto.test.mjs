@@ -1,4 +1,4 @@
-// Run with: node --test web/
+// Run with: node --test extension/src/crypto.test.mjs
 // Uses the same fixed vectors as RoomCryptoTest.kt, so the web and Android apps provably agree.
 import { test } from "node:test";
 import assert from "node:assert/strict";

@@ -4,8 +4,8 @@ import {
   getFirestore, connectFirestoreEmulator, collection, doc, query, where, limit,
   getDocs, getDoc, setDoc, updateDoc, serverTimestamp,
 } from "firebase/firestore";
-import * as C from "../../web/crypto.js";
-import { FIREBASE_CONFIG, FIRESTORE_DATABASE_ID } from "../../web/config.js";
+import * as C from "./crypto.js";
+import { FIREBASE_CONFIG, FIRESTORE_DATABASE_ID } from "./config.js";
 
 export { C };
 export const APP_VERSION = "ext-1";
@@ -37,7 +37,7 @@ export function openDb(settings) {
   const config = settings.emulator
     ? { apiKey: "demo", projectId: "demo-no-project", appId: "demo" }
     : FIREBASE_CONFIG;
-  if (!config) throw new Error("Firebase isn't configured: fill in web/config.js and rebuild.");
+  if (!config) throw new Error("Firebase isn't configured: fill in extension/src/config.js and rebuild.");
   const app = initializeApp(config, `clipbridge-${++appCounter}`);
   const db = !settings.emulator && FIRESTORE_DATABASE_ID ? getFirestore(app, FIRESTORE_DATABASE_ID) : getFirestore(app);
   if (settings.emulator) {

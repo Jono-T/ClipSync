@@ -1,7 +1,8 @@
 # ClipBridge for Chrome
 
 A Chrome extension that keeps your computer's clipboard in sync with your ClipBridge phones,
-end-to-end encrypted with the same pairing code (it shares `web/crypto.js` with the web companion).
+end-to-end encrypted with the same pairing code. `src/crypto.js` is a port of the app's `RoomCrypto.kt`,
+checked against the same test vectors (`node --test extension/src/crypto.test.mjs`).
 
 ## What it does
 
@@ -31,4 +32,4 @@ end-to-end encrypted with the same pairing code (it shares `web/crypto.js` with 
    folder (or `extension/dist`).
 3. Click the ClipBridge icon and enter your phone's pairing code.
 
-The Firebase project comes from `web/config.js`; rebuild after changing it.
+The Firebase project comes from `src/config.js`; rebuild after changing it.

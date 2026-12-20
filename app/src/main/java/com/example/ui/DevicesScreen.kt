@@ -186,7 +186,7 @@ fun DevicesScreen(
                     ) {
                         PairingQrCode(pairingCode = localConfig.pairingCode)
                         Text(
-                            text = "Scan with ClipBridge on another phone, or open the web companion and enter the code.",
+                            text = "Scan with ClipBridge on another phone, or enter the code in the ClipBridge Chrome extension.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

@@ -215,7 +215,7 @@ test("Encrypted image clips up to the size limit are accepted, larger ones rejec
   );
 });
 
-test("The web companion can register as a WEB device", async () => {
+test("The Chrome extension can register as a WEB device", async () => {
   const db = testEnv.unauthenticatedContext().firestore();
   const now = new Date(Date.now() - 4000);
   await assertSucceeds(

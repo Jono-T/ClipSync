@@ -30,7 +30,7 @@ enum class BackgroundAccessMode(val label: String) {
     SHIZUKU("Shizuku"),
     ADB("ADB"),
 
-    /** The web companion (browser tab). */
+    /** The Chrome extension. */
     WEB("Web");
 
     companion object {

@@ -109,7 +109,7 @@ class RoomCryptoTest {
     }
 
     /**
-     * Fixed vectors shared with the web companion's tests (web/crypto.test.mjs), produced
+     * Fixed vectors shared with the Chrome extension's tests (extension/src/crypto.test.mjs), produced
      * independently with Python's hashlib + cryptography, so both apps provably interoperate.
      */
     @Test
