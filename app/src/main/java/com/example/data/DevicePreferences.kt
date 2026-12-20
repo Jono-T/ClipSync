@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -33,6 +34,7 @@ data class LocalSyncConfig(
     val autoCopyIncoming: Boolean = true,
     val notifyIncoming: Boolean = true,
     val lastSyncedHash: String = "",
+    val messageForwarding: MessageForwardingConfig = MessageForwardingConfig(),
     val loaded: Boolean = false
 )
 
@@ -49,7 +51,20 @@ class DevicePreferences(context: Context) {
         val NOTIFY_INCOMING = booleanPreferencesKey("notify_incoming")
         val LAST_SYNCED_HASH = stringPreferencesKey("last_synced_hash")
         val ROOM_SECRET = stringPreferencesKey("room_secret_v2")
+        val FORWARD_SMS = booleanPreferencesKey("forward_sms")
+        val FORWARD_WHATSAPP = booleanPreferencesKey("forward_whatsapp")
+        val ALLOW_REPLIES = booleanPreferencesKey("allow_message_replies")
+        val FORWARD_OTHER_APPS = stringSetPreferencesKey("forward_other_apps")
+        val SEEN_MESSAGE_APPS = stringSetPreferencesKey("seen_message_apps")
     }
+
+    private fun forwardingFrom(prefs: Preferences) = MessageForwardingConfig(
+        forwardSms = prefs[Keys.FORWARD_SMS] ?: true,
+        forwardWhatsApp = prefs[Keys.FORWARD_WHATSAPP] ?: true,
+        allowReplies = prefs[Keys.ALLOW_REPLIES] ?: true,
+        enabledOtherApps = prefs[Keys.FORWARD_OTHER_APPS] ?: emptySet(),
+        seenApps = MessageApps.decodeSeenApps(prefs[Keys.SEEN_MESSAGE_APPS] ?: emptySet())
+    )
 
     val configFlow: Flow<LocalSyncConfig> = appContext.clipBridgeDataStore.data
         .onStart { migrateToEncryptedRoomIfNeeded() }
@@ -63,6 +78,7 @@ class DevicePreferences(context: Context) {
                 autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
                 notifyIncoming = prefs[Keys.NOTIFY_INCOMING] ?: true,
                 lastSyncedHash = prefs[Keys.LAST_SYNCED_HASH] ?: "",
+                messageForwarding = forwardingFrom(prefs),
                 loaded = true
             )
         }
@@ -93,6 +109,7 @@ class DevicePreferences(context: Context) {
             autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
             notifyIncoming = prefs[Keys.NOTIFY_INCOMING] ?: true,
             lastSyncedHash = prefs[Keys.LAST_SYNCED_HASH] ?: "",
+            messageForwarding = forwardingFrom(prefs),
             loaded = true
         )
     }
@@ -218,6 +235,34 @@ class DevicePreferences(context: Context) {
 
     suspend fun setLastSyncedHash(hash: String) {
         appContext.clipBridgeDataStore.edit { it[Keys.LAST_SYNCED_HASH] = hash }
+    }
+
+    suspend fun setForwardSms(enabled: Boolean) {
+        appContext.clipBridgeDataStore.edit { it[Keys.FORWARD_SMS] = enabled }
+    }
+
+    suspend fun setForwardWhatsApp(enabled: Boolean) {
+        appContext.clipBridgeDataStore.edit { it[Keys.FORWARD_WHATSAPP] = enabled }
+    }
+
+    suspend fun setAllowReplies(enabled: Boolean) {
+        appContext.clipBridgeDataStore.edit { it[Keys.ALLOW_REPLIES] = enabled }
+    }
+
+    suspend fun setForwardOtherApp(packageName: String, enabled: Boolean) {
+        appContext.clipBridgeDataStore.edit { prefs ->
+            val current = prefs[Keys.FORWARD_OTHER_APPS] ?: emptySet()
+            prefs[Keys.FORWARD_OTHER_APPS] = if (enabled) current + packageName else current - packageName
+        }
+    }
+
+    /** Remembers an app that posted a message notification, so it can be offered as a toggle. */
+    suspend fun rememberMessageApp(packageName: String, label: String) {
+        appContext.clipBridgeDataStore.edit { prefs ->
+            val current = MessageApps.decodeSeenApps(prefs[Keys.SEEN_MESSAGE_APPS] ?: emptySet())
+            if (current[packageName] == label) return@edit
+            prefs[Keys.SEEN_MESSAGE_APPS] = MessageApps.encodeSeenApps(mapOf(packageName to label) + (current - packageName))
+        }
     }
 
     private fun defaultDeviceName(): String {

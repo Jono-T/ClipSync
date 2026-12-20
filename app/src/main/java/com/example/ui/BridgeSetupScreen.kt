@@ -61,6 +61,10 @@ fun BridgeSetupScreen(
     onToggleAutoCopyIncoming: (Boolean) -> Unit,
     onToggleNotifyIncoming: (Boolean) -> Unit,
     onLeavePairingRoom: () -> Unit,
+    onToggleForwardSms: (Boolean) -> Unit,
+    onToggleForwardWhatsApp: (Boolean) -> Unit,
+    onToggleAllowReplies: (Boolean) -> Unit,
+    onToggleForwardOtherApp: (String, Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -77,6 +81,16 @@ fun BridgeSetupScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item(key = "message_forwarding_card") {
+            MessageForwardingCard(
+                config = localConfig.messageForwarding,
+                onToggleForwardSms = onToggleForwardSms,
+                onToggleForwardWhatsApp = onToggleForwardWhatsApp,
+                onToggleAllowReplies = onToggleAllowReplies,
+                onToggleForwardOtherApp = onToggleForwardOtherApp
+            )
+        }
+
         item(key = "shizuku_diagnostics_card") {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,

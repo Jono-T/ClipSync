@@ -2,11 +2,19 @@
 // offscreen.js, so it keeps working when this popup is closed.
 import { onSnapshot, collection, doc, updateDoc, deleteDoc, serverTimestamp } from "firebase/firestore";
 import qrcode from "./vendor/qrcode.mjs";
-import { C, withDefaults, openDb, clipsRef, sendText, writeClip, decodeClips } from "./core.js";
+import {
+  C, withDefaults, openDb, clipsRef, sendText, writeClip, decodeClips,
+  messagesRef, repliesRef, decodeMessages, decodeReplies, queueReply, sourceLabel,
+} from "./core.js";
 import { encodeImage, toPngBlob } from "./images.js";
 
 const $ = (id) => document.getElementById(id);
-const state = { settings: null, db: null, cipher: null, clips: [], devices: [], cache: new Map(), filter: "all", search: "" };
+const state = {
+  settings: null, db: null, cipher: null, clips: [], devices: [], cache: new Map(), filter: "all", search: "",
+  messages: [], replies: [], messageCache: new Map(), replyCache: new Map(),
+  replyOpen: new Set(),    // message ids with the inline reply box open
+  replyDrafts: new Map(),  // message id -> text typed so far
+};
 
 if (new URLSearchParams(location.search).has("tab")) {
   document.documentElement.classList.add("tab");
@@ -75,6 +83,14 @@ async function enterRoom() {
     state.clips = await decodeClips(snap, state.cipher, state.cache);
     renderClips();
   }, (err) => toast(`Sync error: ${err.message}`));
+  onSnapshot(messagesRef(db, state.cipher.roomKey), async (snap) => {
+    state.messages = await decodeMessages(snap, state.cipher, state.messageCache);
+    renderClips();
+  }, (err) => toast(`Message sync error: ${err.message}`));
+  onSnapshot(repliesRef(db, state.cipher.roomKey), async (snap) => {
+    state.replies = await decodeReplies(snap, state.cipher, state.replyCache);
+    renderClips();
+  }, (err) => console.warn("ClipBridge replies error", err));
   onSnapshot(collection(db, "syncRooms", state.cipher.roomKey, "devices"), (snap) => {
     state.devices = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
     renderDevices();
@@ -239,16 +255,131 @@ function imageUrl(clip) {
   return imageUrls.get(key);
 }
 
+function matchesSearch(text) {
+  return !state.search || text.toLowerCase().includes(state.search);
+}
+
+/** Clips and forwarded messages in one feed: pinned clips first, then newest first. */
 function renderClips() {
-  const visible = state.clips.filter((c) => {
+  const clipFilters = ["pinned", "image", "URL", "CODE"];
+  const showClips = state.filter !== "messages";
+  const showMessages = state.filter === "all" || state.filter === "messages";
+  const clips = !showClips ? [] : state.clips.filter((c) => {
     if (state.filter === "pinned" && !c.pinned) return false;
     if (state.filter === "image" && c.kind !== "image") return false;
     if ((state.filter === "URL" || state.filter === "CODE") && c.type !== state.filter) return false;
-    if (state.search && !`${c.text || ""} ${c.sourceDeviceName || ""}`.toLowerCase().includes(state.search)) return false;
-    return true;
+    return matchesSearch(`${c.text || ""} ${c.sourceDeviceName || ""}`);
   });
-  $("clips").replaceChildren(...visible.map(renderClip));
-  $("empty").hidden = state.clips.length > 0;
+  const messages = !showMessages || clipFilters.includes(state.filter) ? [] : state.messages.filter((m) =>
+    matchesSearch(`${m.text} ${m.title} ${m.sender} ${sourceLabel(m)}`));
+  const feed = [
+    ...clips.map((c) => ({ pinned: c.pinned, at: c.updatedAt, node: () => renderClip(c) })),
+    ...messages.map((m) => ({ pinned: false, at: m.postedAt, node: () => renderMessage(m) })),
+  ].sort((a, b) => (b.pinned - a.pinned) || (b.at - a.at));
+
+  // Re-rendering replaces the list, so keep the focused reply box (and its caret) alive.
+  const active = document.activeElement;
+  const focusedReply = active?.dataset?.replyFor;
+  const caret = focusedReply ? [active.selectionStart, active.selectionEnd] : null;
+  $("clips").replaceChildren(...feed.map((f) => f.node()));
+  if (focusedReply) {
+    const box = document.querySelector(`[data-reply-for="${CSS.escape(focusedReply)}"]`);
+    if (box) { box.focus(); box.setSelectionRange(...caret); }
+  }
+  $("empty").hidden = state.clips.length + state.messages.length > 0;
+}
+
+const replyStatusText = (r) => ({
+  QUEUED: "Sending…",
+  SENDING: "Sending…",
+  SENT: "Sent",
+  FAILED: `Failed: ${r.error || "unknown error"}`,
+}[r.status] || r.status);
+
+async function sendReply(message, input) {
+  const text = input.value;
+  if (!text.trim()) return;
+  input.disabled = true;
+  try {
+    if (await queueReply(state.db, state.settings, state.cipher, message, text)) {
+      state.replyDrafts.delete(message.id);
+      state.replyOpen.delete(message.id);
+      renderClips();
+    }
+  } catch (err) {
+    toast(`Couldn't queue reply: ${err.message}`);
+    input.disabled = false;
+  }
+}
+
+function renderMessage(message) {
+  const label = sourceLabel(message);
+  const sourceClass = { SMS: "sms", WHATSAPP: "whatsapp" }[message.source] || "app";
+  const item = el("li", { class: "clip message" });
+  const replies = state.replies.filter((r) => r.messageId === message.id);
+  const open = state.replyOpen.has(message.id);
+  const toggle = () => item.classList.toggle("expanded");
+
+  const replyList = replies.length
+    ? el("ul", { class: "replies" }, replies.map((r) => el("li", { class: `reply status-${r.status.toLowerCase()}` }, [
+        el("span", { class: "reply-text", text: `You: ${r.text}` }),
+        el("span", { class: "reply-status", text: replyStatusText(r) }),
+      ])))
+    : null;
+
+  let replyBox = null;
+  if (open) {
+    replyBox = el("input", {
+      type: "text",
+      class: "reply-input",
+      maxlength: "4000",
+      placeholder: `Reply to ${message.title || label} · Enter to send`,
+      "data-reply-for": message.id,
+    });
+    replyBox.value = state.replyDrafts.get(message.id) || "";
+    replyBox.addEventListener("input", () => state.replyDrafts.set(message.id, replyBox.value));
+    replyBox.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendReply(message, replyBox); }
+      if (e.key === "Escape") { state.replyOpen.delete(message.id); renderClips(); }
+    });
+  }
+
+  item.append(
+    el("div", { class: "meta" }, [
+      el("span", { class: `badge src-${sourceClass}`, text: label }),
+      el("span", { class: "title", text: message.title || label }),
+      el("span", { class: "time", text: relativeTime(message.postedAt) }),
+    ]),
+    message.isGroup && message.sender ? el("div", { class: "sender", text: message.sender }) : null,
+    el("div", { class: "content", text: message.text, onclick: toggle }),
+    replyList,
+    replyBox,
+    el("div", { class: "actions" }, [
+      message.canReply
+        ? el("button", {
+            type: "button",
+            text: open ? "Cancel" : "Reply",
+            onclick: () => {
+              if (open) state.replyOpen.delete(message.id); else state.replyOpen.add(message.id);
+              renderClips();
+              if (!open) document.querySelector(`[data-reply-for="${CSS.escape(message.id)}"]`)?.focus();
+            },
+          })
+        : null,
+      el("button", { type: "button", text: "Copy", onclick: () => copyText(message.text) }),
+      message.canReply ? null : el("small", { class: "muted", text: "Can't reply: notification is gone on the phone" }),
+    ]),
+  );
+  return item;
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("Copied");
+  } catch (err) {
+    toast(`Couldn't copy: ${err.message}`);
+  }
 }
 
 function renderClip(clip) {
