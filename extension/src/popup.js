@@ -35,7 +35,11 @@ function show(view) {
   for (const id of ["view-pair", "view-main", "view-settings"]) $(id).hidden = id !== view;
   const paired = !!state.settings.roomKey;
   $("show-qr").hidden = !paired;
-  $("open-settings").hidden = !paired;
+  const gear = $("open-settings");
+  const inSettings = view === "view-settings";
+  gear.hidden = !paired;
+  gear.title = inSettings ? "Close settings" : "Settings";
+  gear.setAttribute("aria-expanded", String(inSettings));
 }
 
 function toast(message) {
@@ -258,6 +262,8 @@ function wire() {
   $("filter").addEventListener("change", (e) => { state.filter = e.target.value; renderClips(); });
 
   $("open-settings").addEventListener("click", () => {
+    // The icon toggles: pressing it again while settings are open goes back, same as Done.
+    if (!$("view-settings").hidden) return show("view-main");
     $("opt-autosend").checked = state.settings.autoSend;
     $("opt-autocopy").checked = state.settings.autoCopy;
     $("opt-notify").checked = state.settings.notify;
