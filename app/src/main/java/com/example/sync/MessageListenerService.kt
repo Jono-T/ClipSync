@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -30,6 +31,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
@@ -67,6 +70,7 @@ class MessageListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        MessageForwardingStatus.setConnected(true)
         configJob?.cancel()
         configJob = scope.launch {
             deviceId = preferences.ensureDeviceId()
@@ -78,12 +82,14 @@ class MessageListenerService : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        MessageForwardingStatus.setConnected(false)
         configJob?.cancel()
         stopReplyListener()
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
+        MessageForwardingStatus.setConnected(false)
         stopReplyListener()
         scope.cancel()
         super.onDestroy()
@@ -92,9 +98,21 @@ class MessageListenerService : NotificationListenerService() {
     // ---------- forwarding ----------
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        val cfg = config
-        if (!cfg.loaded || cfg.roomKey.isBlank()) return
         if (sbn.packageName == packageName || sbn.isOngoing) return
+        // The settings load asynchronously when the listener connects; wait for them briefly
+        // rather than dropping the first notification.
+        if (!config.loaded) {
+            scope.launch {
+                withTimeoutOrNull(5_000) { preferences.configFlow.first { it.loaded } }?.let { config = it }
+                if (config.loaded) onNotificationPosted(sbn)
+            }
+            return
+        }
+        val cfg = config
+        if (cfg.roomKey.isBlank()) {
+            MessageForwardingStatus.noteNotification("${sbn.packageName}: this phone isn't paired")
+            return
+        }
         val notification = sbn.notification ?: return
         if (notification.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
 
@@ -105,7 +123,9 @@ class MessageListenerService : NotificationListenerService() {
         val messages = extractMessages(sbn, notification, source, label)
         if (messages.isEmpty()) return
 
+        val summary = if (source == MessageSource.APP) label else source.label
         if (!MessageApps.shouldForward(pkg, defaultSms, cfg.messageForwarding)) {
+            MessageForwardingStatus.noteNotification("$summary: not turned on below")
             // Offer the app as a toggle in settings.
             if (source == MessageSource.APP) scope.launch { preferences.rememberMessageApp(pkg, label) }
             return
@@ -113,11 +133,18 @@ class MessageListenerService : NotificationListenerService() {
 
         val canReply = cfg.messageForwarding.allowReplies && findReplyAction(notification) != null
         val roomKey = cfg.roomKey
+        MessageForwardingStatus.noteNotification("$summary · ${messages.last().title}: forwarding")
         scope.launch {
-            val cipher = preferences.cipherForRoom(roomKey) ?: return@launch
+            val cipher = preferences.cipherForRoom(roomKey)
+            if (cipher == null) {
+                MessageForwardingStatus.noteError("This phone has no encryption key for its pairing. Re-enter the pairing code.")
+                return@launch
+            }
+            if (deviceId.isBlank()) deviceId = preferences.ensureDeviceId()
             for (message in messages) {
                 try {
                     val id = repository.pushMessage(roomKey, cipher, deviceId, message, canReply)
+                    MessageForwardingStatus.noteForwarded()
                     messageIdsByKey.getOrPut(sbn.key) { mutableListOf() }.apply {
                         synchronized(this) { add(id); if (size > 50) removeAt(0) }
                     }
@@ -125,6 +152,7 @@ class MessageListenerService : NotificationListenerService() {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Couldn't forward message", e)
+                    MessageForwardingStatus.noteError(e)
                 }
             }
             pruneOccasionally(roomKey)
@@ -315,6 +343,22 @@ class MessageListenerService : NotificationListenerService() {
             }
             return replyable.firstOrNull { it.semanticAction == NotificationCompat.Action.SEMANTIC_ACTION_REPLY }
                 ?: replyable.firstOrNull()
+        }
+
+        /**
+         * Asks Android to reconnect the listener. Android often leaves it disconnected after the
+         * app is updated or killed, even though access is still granted; toggling the component
+         * forces a fresh bind where requestRebind alone isn't enough.
+         */
+        fun restartListener(context: Context) {
+            val component = ComponentName(context, MessageListenerService::class.java)
+            val pm = context.packageManager
+            runCatching {
+                pm.setComponentEnabledSetting(component, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+                pm.setComponentEnabledSetting(component, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
+            }.onFailure { Log.w(TAG, "Couldn't toggle the listener component", it) }
+            runCatching { requestRebind(component) }
+                .onFailure { Log.w(TAG, "requestRebind failed", it) }
         }
 
         fun hasNotificationAccess(context: Context): Boolean =
