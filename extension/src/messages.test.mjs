@@ -25,6 +25,8 @@ test("forwarded messages decrypt, skip foreign payloads and sort newest first", 
   assert.equal(messages[1].sender, "Mum");
   assert.equal(messages[1].isGroup, true);
   assert.equal(messages[1].canReply, true);
+  assert.equal(messages[1].fromNotification, true);
+  assert.equal(messages[0].fromNotification, false);
   assert.equal(sourceLabel(messages[0]), "SMS");
   assert.equal(sourceLabel(messages[1]), "WhatsApp");
   assert.equal(sourceLabel({ source: "APP", appLabel: "Telegram" }), "Telegram");

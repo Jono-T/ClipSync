@@ -153,6 +153,8 @@ export async function decodeMessages(snap, cipher, cache) {
       sender: String(v.sender || ""),
       isGroup: !!v.isGroup,
       text: v.text,
+      // Test messages from the phone app have no notification behind them.
+      fromNotification: !!v.key,
     });
   }
   for (const id of [...cache.keys()]) if (!seen.has(id)) cache.delete(id);
