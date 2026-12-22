@@ -16,6 +16,10 @@ import com.example.data.ClipboardRepository
 import com.example.data.DevicePreferences
 import com.example.data.LocalSyncConfig
 import com.example.data.SyncDevice
+import com.example.data.ForwardedMessage
+import com.example.data.MessageRepository
+import com.example.data.MessageSource
+import com.example.sync.MessageForwardingStatus
 import com.example.sync.BridgeDiagnosticState
 import com.example.sync.ClipContentReader
 import com.example.sync.ClipboardSyncService
@@ -372,6 +376,43 @@ class MainViewModel(
 
     fun setForwardOtherApp(packageName: String, enabled: Boolean) {
         viewModelScope.launch { preferences.setForwardOtherApp(packageName, enabled) }
+    }
+
+    /** Sends a test message to the Chrome extension, so forwarding can be checked end to end. */
+    fun sendTestMessage(context: Context) {
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            try {
+                val config = preferences.getSnapshot()
+                val cipher = preferences.cipherForRoom(roomKey)
+                    ?: throw IllegalStateException("This phone has no encryption key for its pairing. Re-enter the pairing code.")
+                val now = System.currentTimeMillis()
+                MessageRepository(appContext).pushMessage(
+                    roomKey = roomKey,
+                    cipher = cipher,
+                    deviceId = config.deviceId,
+                    message = ForwardedMessage(
+                        packageName = appContext.packageName,
+                        appLabel = "ClipBridge",
+                        source = MessageSource.APP,
+                        title = "Test message",
+                        sender = config.deviceName,
+                        isGroup = false,
+                        text = "Message forwarding from ${config.deviceName} works.",
+                        postedAt = now,
+                        notificationKey = ""
+                    ),
+                    canReply = false
+                )
+                MessageForwardingStatus.noteForwarded()
+                _snackbarMessages.emit("Test message sent. It should appear in Chrome now.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                MessageForwardingStatus.noteError(e)
+                _snackbarMessages.emit("Test failed: ${MessageForwardingStatus.describe(e)}")
+            }
+        }
     }
 
     fun setAutoCopyIncoming(enabled: Boolean) {

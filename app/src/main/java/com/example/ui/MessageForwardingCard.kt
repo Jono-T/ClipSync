@@ -18,6 +18,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +32,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.sync.MessageForwardingStatus
+import kotlinx.coroutines.delay
 import com.example.data.MessageApps
 import com.example.data.MessageForwardingConfig
 import com.example.sync.MessageListenerService
@@ -44,21 +49,35 @@ fun MessageForwardingCard(
     onToggleForwardSms: (Boolean) -> Unit,
     onToggleForwardWhatsApp: (Boolean) -> Unit,
     onToggleAllowReplies: (Boolean) -> Unit,
-    onToggleForwardOtherApp: (String, Boolean) -> Unit
+    onToggleForwardOtherApp: (String, Boolean) -> Unit,
+    onSendTestMessage: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasAccess by remember { mutableStateOf(MessageListenerService.hasNotificationAccess(context)) }
+    var resumeCount by remember { mutableIntStateOf(0) }
+    val status by MessageForwardingStatus.state.collectAsStateWithLifecycle()
 
     // Re-check when coming back from Android's settings screen.
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasAccess = MessageListenerService.hasNotificationAccess(context)
+                resumeCount++
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Access granted but Android never connected the listener (common after an app update):
+    // give it a moment to bind on its own, then ask Android to reconnect it.
+    LaunchedEffect(resumeCount, hasAccess) {
+        if (!hasAccess) return@LaunchedEffect
+        delay(3_000)
+        if (!MessageForwardingStatus.state.value.listenerConnected) {
+            MessageListenerService.restartListener(context)
+        }
     }
 
     Surface(
@@ -105,6 +124,43 @@ fun MessageForwardingCard(
             }
 
             if (hasAccess) {
+                StatusRow(
+                    label = "Listener",
+                    value = if (status.listenerConnected) "Running" else "Not running",
+                    ok = status.listenerConnected
+                )
+                StatusRow(
+                    label = "Last forwarded",
+                    value = if (status.lastForwardedAt == 0L) "Nothing yet" else ago(status.lastForwardedAt),
+                    ok = status.lastForwardedAt != 0L
+                )
+                status.lastNotification?.let {
+                    Text(
+                        "Last notification (${ago(status.lastNotificationAt)}): $it",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                status.lastError?.let {
+                    Text(
+                        "Error (${ago(status.lastErrorAt)}): $it",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("forwarding_error")
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = onSendTestMessage,
+                        modifier = Modifier.weight(1f).testTag("send_test_message_button")
+                    ) { Text("Send test message") }
+                    if (!status.listenerConnected) {
+                        OutlinedButton(
+                            onClick = { MessageListenerService.restartListener(context) },
+                            modifier = Modifier.weight(1f).testTag("restart_listener_button")
+                        ) { Text("Restart listener") }
+                    }
+                }
                 OutlinedButton(
                     onClick = { MessageListenerService.openAccessSettings(context) },
                     modifier = Modifier.fillMaxWidth().testTag("notification_access_button")
@@ -170,6 +226,32 @@ fun MessageForwardingCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StatusRow(label: String, value: String, ok: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            value,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary
+        )
+    }
+}
+
+private fun ago(millis: Long): String {
+    val seconds = (System.currentTimeMillis() - millis) / 1000
+    return when {
+        seconds < 60 -> "just now"
+        seconds < 3600 -> "${seconds / 60} min ago"
+        seconds < 86_400 -> "${seconds / 3600} h ago"
+        else -> "${seconds / 86_400} d ago"
     }
 }
 

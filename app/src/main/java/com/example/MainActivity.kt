@@ -434,6 +434,7 @@ fun ClipBridgeMainShell(
                             onToggleForwardWhatsApp = viewModel::setForwardWhatsApp,
                             onToggleAllowReplies = viewModel::setAllowReplies,
                             onToggleForwardOtherApp = viewModel::setForwardOtherApp,
+                            onSendTestMessage = { viewModel.sendTestMessage(context) },
                             onLeavePairingRoom = {
                                 scope.launch {
                                     viewModel.leavePairingRoom(context)

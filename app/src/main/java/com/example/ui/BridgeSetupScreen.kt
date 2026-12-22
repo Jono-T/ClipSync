@@ -65,6 +65,7 @@ fun BridgeSetupScreen(
     onToggleForwardWhatsApp: (Boolean) -> Unit,
     onToggleAllowReplies: (Boolean) -> Unit,
     onToggleForwardOtherApp: (String, Boolean) -> Unit,
+    onSendTestMessage: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -87,7 +88,8 @@ fun BridgeSetupScreen(
                 onToggleForwardSms = onToggleForwardSms,
                 onToggleForwardWhatsApp = onToggleForwardWhatsApp,
                 onToggleAllowReplies = onToggleAllowReplies,
-                onToggleForwardOtherApp = onToggleForwardOtherApp
+                onToggleForwardOtherApp = onToggleForwardOtherApp,
+                onSendTestMessage = onSendTestMessage
             )
         }
 
