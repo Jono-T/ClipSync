@@ -440,7 +440,8 @@ function renderMessage(message) {
     });
   }
 
-  item.append(
+  // append() would turn a null into the text "null", so drop the parts this message doesn't have.
+  item.append(...[
     el("div", { class: "meta" }, [
       el("span", { class: `badge src-${sourceClass}`, text: label }),
       el("span", { class: "title", text: message.title || label }),
@@ -463,9 +464,12 @@ function renderMessage(message) {
           })
         : null,
       el("button", { type: "button", text: "Copy", onclick: () => copyText(message.text) }),
-      message.canReply ? null : el("small", { class: "muted", text: "Can't reply: notification is gone on the phone" }),
+      // Only messages that came from a real notification could ever be answered.
+      message.canReply || !message.fromNotification
+        ? null
+        : el("small", { class: "muted", text: "Can't reply: notification is gone on the phone" }),
     ]),
-  );
+  ].filter(Boolean));
   return item;
 }
 
