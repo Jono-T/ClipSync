@@ -21,14 +21,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.ui.res.painterResource
+import com.example.R
+import com.example.data.BackgroundAccessMode
+import com.example.data.timestampMillis
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -102,7 +102,7 @@ fun DevicesScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Link,
+                                painter = painterResource(R.drawable.ic_link),
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
@@ -153,7 +153,7 @@ fun DevicesScreen(
                                     modifier = Modifier.testTag("copy_pairing_code_button")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.ContentCopy,
+                                        painter = painterResource(R.drawable.ic_content_copy),
                                         contentDescription = "Copy pairing code"
                                     )
                                 }
@@ -208,7 +208,7 @@ fun DevicesScreen(
                             .fillMaxWidth()
                             .testTag("scan_pairing_qr_button")
                     ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(painter = painterResource(R.drawable.ic_qr_code_scanner), contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Scan QR Code")
                     }
@@ -223,7 +223,7 @@ fun DevicesScreen(
                                 .weight(1f)
                                 .testTag("open_join_code_dialog_button")
                         ) {
-                            Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(painter = painterResource(R.drawable.ic_link), contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Join Code")
                         }
@@ -260,7 +260,7 @@ fun DevicesScreen(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.PhoneAndroid,
+                            painter = painterResource(R.drawable.ic_phone_android),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -292,7 +292,7 @@ fun DevicesScreen(
 
         item(key = "paired_devices_heading") {
             Text(
-                text = "PAIRED ANDROID DEVICES",
+                text = "PAIRED DEVICES",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp)
@@ -455,15 +455,16 @@ private fun DeviceRowCard(
     isCurrentDevice: Boolean,
     onDelete: () -> Unit
 ) {
-    val seenMs = (device.lastSeenAt ?: device.updatedAt)?.toDate()?.time
+    val seenMs = timestampMillis(device.lastSeenAt ?: device.updatedAt)
     val seenText = remember(seenMs) {
-        if (seenMs == null) "Active"
+        if (seenMs == 0L) "Active"
         else DateUtils.getRelativeTimeSpanString(
             seenMs,
             System.currentTimeMillis(),
             DateUtils.MINUTE_IN_MILLIS
         ).toString()
     }
+    val isWeb = device.parsedBackgroundMode == BackgroundAccessMode.WEB || device.id.startsWith("web_")
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -481,8 +482,8 @@ private fun DeviceRowCard(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Icon(
-                imageVector = Icons.Rounded.PhoneAndroid,
-                contentDescription = "Android device",
+                painter = painterResource(if (isWeb) R.drawable.ic_laptop else R.drawable.ic_phone_android),
+                contentDescription = if (isWeb) "Chrome extension" else "Android device",
                 tint = if (device.syncEnabled) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
             )
             Column(modifier = Modifier.weight(1f)) {
@@ -494,7 +495,8 @@ private fun DeviceRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Android • ${device.parsedBackgroundMode.label} • $seenText",
+                    text = if (isWeb) "Chrome Extension • $seenText"
+                    else "Android • ${device.parsedBackgroundMode.label} • $seenText",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -505,7 +507,7 @@ private fun DeviceRowCard(
                     modifier = Modifier.testTag("delete_device_button_${device.id}")
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
+                        imageVector = Icons.Outlined.Delete,
                         contentDescription = "Remove device",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )

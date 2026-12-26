@@ -16,6 +16,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import android.net.ConnectivityManager
+import android.net.Network
 import com.example.data.ClipClassifier
 import com.example.data.ClipHistoryPolicy
 import com.example.data.ClipboardItem
@@ -23,6 +25,8 @@ import com.example.data.ClipboardRepository
 import com.example.data.DevicePreferences
 import com.example.data.ImageClipCodec
 import com.example.data.LocalSyncConfig
+import com.example.data.PendingClipQueue
+import com.example.data.timestampMillis
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,10 +50,21 @@ class ClipboardSyncService : Service() {
     private lateinit var clipboardManager: ClipboardManager
     private lateinit var repository: ClipboardRepository
     private lateinit var preferences: DevicePreferences
+    private lateinit var pendingQueue: PendingClipQueue
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallbackRegistered = false
 
     private var remoteObserverJob: Job? = null
     private var heartbeatJob: Job? = null
     private var shizukuMonitorJob: Job? = null
+    private var queueDrainJob: Job? = null
+    private val drainSignal = Channel<Unit>(Channel.CONFLATED)
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            drainSignal.trySend(Unit)
+        }
+    }
 
     @Volatile
     private var lastOutgoingHash: String = ""
@@ -82,8 +97,14 @@ class ClipboardSyncService : Service() {
     override fun onCreate() {
         super.onCreate()
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        repository = ClipboardRepository(applicationContext)
+        repository = ClipboardRepository.getInstance(applicationContext)
         preferences = DevicePreferences(applicationContext)
+        pendingQueue = PendingClipQueue(applicationContext)
+        connectivityManager = getSystemService(ConnectivityManager::class.java)
+        runCatching {
+            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
         createNotificationChannel()
         IncomingClipNotifier.createChannel(this)
         _isRunning.value = true
@@ -120,6 +141,7 @@ class ClipboardSyncService : Service() {
         attachClipboardListener()
         startShizukuBackgroundMonitor()
         startRemoteObserver()
+        startQueueDrainer()
         startDeviceHeartbeat()
         return START_STICKY
     }
@@ -139,8 +161,13 @@ class ClipboardSyncService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         runCatching { clipboardManager.removePrimaryClipChangedListener(clipListener) }
+        if (networkCallbackRegistered) {
+            runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+            networkCallbackRegistered = false
+        }
         shizukuMonitorJob?.cancel()
         remoteObserverJob?.cancel()
+        queueDrainJob?.cancel()
         heartbeatJob?.cancel()
         serviceScope.cancel()
         _isRunning.value = false
@@ -236,8 +263,6 @@ class ClipboardSyncService : Service() {
             return false
         }
 
-        lastOutgoingHash = hash
-        lastIncomingHash = ""
         val result = when (clip) {
             is LocalClip.Text -> repository.pushClip(
                 roomKey = config.roomKey,
@@ -258,15 +283,64 @@ class ClipboardSyncService : Service() {
             }
         }
         if (result.isSuccess) {
+            lastOutgoingHash = hash
+            lastIncomingHash = ""
             preferences.setLastSyncedHash(hash)
+            if (clip is LocalClip.Text) {
+                pendingQueue.markSucceeded(config.roomKey, hash)
+            }
             _lastEventText.value = when (clip) {
                 is LocalClip.Text -> "Synced copy (${clip.text.take(28)})"
                 is LocalClip.Image -> "Synced image"
             }
             return true
         }
+        if (clip is LocalClip.Text) {
+            pendingQueue.enqueue(
+                roomKey = config.roomKey,
+                hash = hash,
+                content = clip.text,
+                sourceDeviceId = config.deviceId,
+                sourceDeviceName = config.deviceName
+            )
+            drainSignal.trySend(Unit)
+            _lastEventText.value = "Queued offline (${clip.text.take(22)})"
+        }
         Log.w(TAG, "Failed to push clipboard for room=${config.roomKey.take(8)}")
         return false
+    }
+
+    private fun startQueueDrainer() {
+        if (queueDrainJob?.isActive == true) return
+        queueDrainJob = serviceScope.launch {
+            while (isActive) {
+                val config = preferences.getSnapshot()
+                if (config.roomKey.isNotBlank()) {
+                    val ready = pendingQueue.readyEntries(config.roomKey)
+                    for (entry in ready) {
+                        val res = repository.pushClip(
+                            roomKey = entry.roomKey,
+                            content = entry.content,
+                            sourceDeviceId = entry.sourceDeviceId,
+                            sourceDeviceName = entry.sourceDeviceName
+                        )
+                        if (res.isSuccess) {
+                            pendingQueue.markSucceeded(entry.roomKey, entry.hash)
+                            lastOutgoingHash = entry.hash
+                            lastIncomingHash = ""
+                            preferences.setLastSyncedHash(entry.hash)
+                            _lastEventText.value = "Synced queued copy"
+                        } else {
+                            pendingQueue.markFailed(entry.roomKey, entry.hash)
+                        }
+                    }
+                    val nextWait = pendingQueue.nextDelayMs(config.roomKey) ?: QUEUE_IDLE_WAIT_MS
+                    withTimeoutOrNull(nextWait) { drainSignal.receive() }
+                } else {
+                    withTimeoutOrNull(QUEUE_IDLE_WAIT_MS) { drainSignal.receive() }
+                }
+            }
+        }
     }
 
     private fun startRemoteObserver() {
@@ -284,10 +358,10 @@ class ClipboardSyncService : Service() {
 
                     while (isActive) {
                         try {
-                            repository.observeClips(roomKey).collectLatest { clips ->
+                            repository.observeClipsShared(roomKey).collectLatest { clips ->
                                 latestClipsById = clips.associateBy { it.id }
                                 val latest = clips
-                                    .maxByOrNull { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
+                                    .maxByOrNull { timestampMillis(it.updatedAt ?: it.createdAt) }
                                 if (!initialSnapshotProcessed) {
                                     // Mark the first snapshot as seen even when the room is empty,
                                     // otherwise the first clip ever sent to a new room is skipped.
@@ -338,7 +412,7 @@ class ClipboardSyncService : Service() {
         if (config.autoCopyIncoming) {
             lastOutgoingHash = ""
             preferences.setLastSyncedHash(hash)
-            copied = writeToSystemClipboard(clip)
+            copied = writeToSystemClipboard(config.roomKey, clip)
             if (copied) _lastEventText.value = "Received from ${clip.sourceDeviceName}"
         }
         if (config.notifyIncoming) {
@@ -352,11 +426,12 @@ class ClipboardSyncService : Service() {
                 IncomingClipNotifier.cancel(applicationContext)
                 return@launch
             }
+            val config = preferences.getSnapshot()
             val hash = clip.contentHash.ifBlank { ClipClassifier.sha256Hex(clip.content) }
             lastIncomingHash = hash
             lastOutgoingHash = ""
             preferences.setLastSyncedHash(hash)
-            if (writeToSystemClipboard(clip)) {
+            if (writeToSystemClipboard(config.roomKey, clip)) {
                 _lastEventText.value = "Copied from ${clip.sourceDeviceName}"
                 IncomingClipNotifier.show(applicationContext, clip, copied = true)
             }
@@ -364,9 +439,9 @@ class ClipboardSyncService : Service() {
     }
 
     /** Puts [clip] on this device's clipboard. Apps may set the clipboard from the background. */
-    private suspend fun writeToSystemClipboard(clip: ClipboardItem): Boolean {
-        val image = clip.imageBytes
-        if (image == null && ShizukuBridge.writeClipboardViaShizuku(clip.content)) return true
+    private suspend fun writeToSystemClipboard(roomKey: String, clip: ClipboardItem): Boolean {
+        val image = if (clip.isImage) repository.loadFullImageBytes(roomKey, clip) else null
+        if (image == null && !clip.isImage && ShizukuBridge.writeClipboardViaShizuku(clip.content)) return true
         return withContext(Dispatchers.Main) {
             runCatching {
                 val data = if (image != null) {
@@ -485,6 +560,7 @@ class ClipboardSyncService : Service() {
         private const val SHIZUKU_SCREEN_OFF_POLL_MS = 10_000L
         // "Last seen" only needs minute-level accuracy; 15 min cuts wakeups and Firestore writes.
         private const val HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000L
+        private const val QUEUE_IDLE_WAIT_MS = 30_000L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning = _isRunning.asStateFlow()
@@ -518,7 +594,11 @@ class ClipboardSyncService : Service() {
                 action = ACTION_CAPTURE
             }
             runCatching {
-                ContextCompat.startForegroundService(context, intent)
+                if (_isRunning.value) {
+                    context.startService(intent)
+                } else {
+                    ContextCompat.startForegroundService(context, intent)
+                }
             }
         }
 

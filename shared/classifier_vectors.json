@@ -1,0 +1,22 @@
+[
+  { "input": "https://example.com/path?a=1&b=2", "expected": "URL" },
+  { "input": "  HTTP://DEVELOPER.ANDROID.COM  ", "expected": "URL" },
+  { "input": "https://example.com two words", "expected": "TEXT" },
+  { "input": " someone@example.org ", "expected": "EMAIL" },
+  { "input": "first.last+tag@sub.domain.co", "expected": "EMAIL" },
+  { "input": "1234", "expected": "OTP" },
+  { "input": "482913", "expected": "OTP" },
+  { "input": "12345678", "expected": "OTP" },
+  { "input": "123", "expected": "TEXT" },
+  { "input": "123456789", "expected": "TEXT" },
+  { "input": "fun main() { println(1) }", "expected": "CODE" },
+  { "input": "const x = 42", "expected": "CODE" },
+  { "input": "import kotlinx.coroutines.flow", "expected": "CODE" },
+  { "input": "adb shell dumpsys", "expected": "CODE" },
+  { "input": "SELECT * FROM clips", "expected": "CODE" },
+  { "input": "select id from users", "expected": "CODE" },
+  { "input": "a = 1;\nb = 2;\nc = 3;", "expected": "CODE" },
+  { "input": "items\n  .map(x => x + 1)\n  .filter(Boolean)", "expected": "CODE" },
+  { "input": "Pick up milk on the way home", "expected": "TEXT" },
+  { "input": "Hello, world!", "expected": "TEXT" }
+]

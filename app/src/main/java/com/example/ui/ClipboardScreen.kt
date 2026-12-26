@@ -1,19 +1,12 @@
 package com.example.ui
 
-import android.net.Uri
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
-import com.example.data.ImageClipCodec
-import com.example.sync.SharedImageStore
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
-import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -35,22 +28,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.PushPin
-import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentPasteGo
-import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.PhoneAndroid
-import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,26 +54,34 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
-import com.example.data.ClipContentType
+import com.example.data.BackgroundAccessMode
 import com.example.data.ClipboardItem
+import com.example.data.ImageClipCodec
 import com.example.data.LocalSyncConfig
 import com.example.sync.BridgeDiagnosticState
+import com.example.sync.SharedImageStore
 import com.example.ui.theme.MonoFontFamily
+import kotlinx.coroutines.launch
 
 @Composable
 fun ClipboardScreen(
     clipsState: UiState<List<ClipboardItem>>,
+    hasAnyClips: Boolean,
+    filterCounts: Map<ClipFilter, Int>,
+    deviceModes: Map<String, BackgroundAccessMode>,
     searchQuery: String,
     activeFilter: ClipFilter,
     localConfig: LocalSyncConfig,
@@ -99,9 +91,11 @@ fun ClipboardScreen(
     serviceRunning: Boolean,
     onSearchChange: (String) -> Unit,
     onFilterChange: (ClipFilter) -> Unit,
+    onClearFilters: () -> Unit,
     onPushLocalClipboard: () -> Unit,
     onAddManualClip: (String) -> Unit,
     onSendImage: (Uri) -> Unit,
+    onLoadFullImage: suspend (ClipboardItem) -> ByteArray?,
     onCopyClip: (ClipboardItem) -> Unit,
     onCopyPairingCode: () -> Unit,
     onTogglePin: (ClipboardItem) -> Unit,
@@ -113,12 +107,14 @@ fun ClipboardScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showAddDialog by remember { mutableStateOf(false) }
-    // The system photo picker needs no storage permission.
+    var showClearDialog by remember { mutableStateOf(false) }
+    var previewClip by remember { mutableStateOf<ClipboardItem?>(null) }
+
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) onSendImage(uri)
     }
-    var showClearDialog by remember { mutableStateOf(false) }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -126,10 +122,35 @@ fun ClipboardScreen(
         onToggleService(true)
     }
 
+    val toggleSyncWithPermission: (Boolean) -> Unit = { enable ->
+        if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                onToggleService(true)
+            }
+        } else {
+            onToggleService(enable)
+        }
+    }
+
+    val shareImageBytes: (ByteArray) -> Unit = { bytes ->
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = ImageClipCodec.mimeType(bytes) ?: "image/*"
+            putExtra(Intent.EXTRA_STREAM, SharedImageStore.uriFor(context, bytes))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Share image"))
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 92.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item(key = "sync_status_card") {
@@ -139,19 +160,7 @@ fun ClipboardScreen(
                     pairingCode = localConfig.pairingCode,
                     bridgeState = bridgeState,
                     lastSyncEvent = lastSyncEvent,
-                    onToggleSync = { enable ->
-                        if (enable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.POST_NOTIFICATIONS
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (!granted) {
-                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                                return@SyncStatusBanner
-                            }
-                        }
-                        onToggleService(enable)
-                    },
+                    onToggleSync = toggleSyncWithPermission,
                     onCopyPairingCode = onCopyPairingCode,
                     onOpenPairTab = onOpenPairTab,
                     onOpenBridgeTab = onOpenBridgeTab
@@ -196,10 +205,12 @@ fun ClipboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         ClipFilter.entries.forEach { filter ->
+                            val count = filterCounts[filter]
+                            val label = if (count != null && count > 0) "${filter.label} ($count)" else filter.label
                             FilterChip(
                                 selected = activeFilter == filter,
                                 onClick = { onFilterChange(filter) },
-                                label = { Text(filter.label) },
+                                label = { Text(label) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -213,7 +224,7 @@ fun ClipboardScreen(
                             modifier = Modifier.testTag("clear_unpinned_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteSweep,
+                                painter = painterResource(R.drawable.ic_delete_sweep),
                                 contentDescription = "Clear unpinned clips",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -255,34 +266,40 @@ fun ClipboardScreen(
                     val clips = clipsState.data
                     if (clips.isEmpty()) {
                         item(key = "empty_state") {
-                            EmptyClipsCard(
-                                pairingCode = localConfig.pairingCode,
-                                onCopyPairingCode = onCopyPairingCode,
-                                onAddClick = { showAddDialog = true }
-                            )
+                            if (hasAnyClips && (searchQuery.isNotBlank() || activeFilter != ClipFilter.ALL)) {
+                                EmptyFilteredCard(onClearFilters = onClearFilters)
+                            } else {
+                                EmptyClipsCard(
+                                    pairingCode = localConfig.pairingCode,
+                                    onCopyPairingCode = onCopyPairingCode,
+                                    onAddClick = { showAddDialog = true }
+                                )
+                            }
                         }
                     } else {
                         items(clips, key = { it.id }) { clip ->
-                            ClipboardItemCard(
+                            SwipeableClipboardItemCard(
                                 clip = clip,
                                 isLocalDevice = clip.sourceDeviceId == localConfig.deviceId,
+                                isWebDevice = isWebSource(clip.sourceDeviceId, deviceModes),
                                 onCopy = { onCopyClip(clip) },
                                 onTogglePin = { onTogglePin(clip) },
                                 onShare = {
-                                    val image = clip.imageBytes
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        if (image != null) {
-                                            type = ImageClipCodec.mimeType(image) ?: "image/*"
-                                            putExtra(Intent.EXTRA_STREAM, SharedImageStore.uriFor(context, image))
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        } else {
+                                    if (clip.isImage) {
+                                        scope.launch {
+                                            val bytes = onLoadFullImage(clip) ?: clip.imageBytes
+                                            if (bytes != null) shareImageBytes(bytes)
+                                        }
+                                    } else {
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                             type = "text/plain"
                                             putExtra(Intent.EXTRA_TEXT, clip.content)
                                         }
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share clip"))
                                     }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Share clip"))
                                 },
-                                onDelete = { onDeleteClip(clip) }
+                                onDelete = { onDeleteClip(clip) },
+                                onPreviewImage = { previewClip = clip }
                             )
                         }
                     }
@@ -303,6 +320,16 @@ fun ClipboardScreen(
         }
     }
 
+    previewClip?.let { clip ->
+        ImagePreviewDialog(
+            clip = clip,
+            loadFullBytes = onLoadFullImage,
+            onCopy = { onCopyClip(clip) },
+            onShare = shareImageBytes,
+            onDismiss = { previewClip = null }
+        )
+    }
+
     if (showAddDialog) {
         AddClipDialog(
             onDismiss = { showAddDialog = false },
@@ -321,7 +348,7 @@ fun ClipboardScreen(
         AlertDialog(
             onDismissRequest = { showClearDialog = false },
             title = { Text("Clear unpinned clips?") },
-            text = { Text("Pinned snippets stay safe across your paired Android devices. All unpinned history will be removed.") },
+            text = { Text("Pinned snippets stay safe across your paired devices. All unpinned history will be removed.") },
             confirmButton = {
                 Button(
                     onClick = {
@@ -354,7 +381,65 @@ private fun SyncStatusBanner(
     onOpenPairTab: () -> Unit,
     onOpenBridgeTab: () -> Unit
 ) {
+    val isLive = serviceRunning && autoSyncEnabled
     val hasElevatedAccess = bridgeState.backgroundCaptureReady
+    var expanded by remember(isLive && hasElevatedAccess) { mutableStateOf(!(isLive && hasElevatedAccess)) }
+
+    if (!expanded && isLive && hasElevatedAccess) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            shape = RoundedCornerShape(999.dp),
+            tonalElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.secondary)
+                    )
+                    Text(
+                        text = lastSyncEvent ?: "Live • ${bridgeState.activeMode.label}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onCopyPairingCode,
+                        modifier = Modifier.testTag("banner_copy_pairing_code")
+                    ) {
+                        Text(pairingCode, fontFamily = MonoFontFamily, style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(
+                        onClick = { expanded = true },
+                        modifier = Modifier.testTag("expand_sync_banner_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = "Expand sync status"
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(18.dp),
@@ -380,27 +465,23 @@ private fun SyncStatusBanner(
                             .size(38.dp)
                             .clip(CircleShape)
                             .background(
-                                if (serviceRunning && autoSyncEnabled) {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                }
+                                if (isLive) MaterialTheme.colorScheme.secondaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant
                             ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = if (serviceRunning) Icons.Rounded.Sync else Icons.Rounded.ContentPasteGo,
+                            painter = painterResource(
+                                if (serviceRunning) R.drawable.ic_sync else R.drawable.ic_content_paste_go
+                            ),
                             contentDescription = null,
-                            tint = if (serviceRunning && autoSyncEnabled) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
+                            tint = if (isLive) MaterialTheme.colorScheme.secondary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Column {
                         Text(
-                            text = if (serviceRunning && autoSyncEnabled) "Live Sync Active" else "Background Sync Paused",
+                            text = if (isLive) "Live Sync Active" else "Background Sync Paused",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -414,11 +495,21 @@ private fun SyncStatusBanner(
                     }
                 }
 
-                FilledTonalButton(
-                    onClick = { onToggleSync(!(serviceRunning && autoSyncEnabled)) },
-                    modifier = Modifier.testTag("toggle_sync_service_button")
-                ) {
-                    Text(if (serviceRunning && autoSyncEnabled) "Pause" else "Start")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FilledTonalButton(
+                        onClick = { onToggleSync(!isLive) },
+                        modifier = Modifier.testTag("toggle_sync_service_button")
+                    ) {
+                        Text(if (isLive) "Pause" else "Start")
+                    }
+                    if (isLive && hasElevatedAccess) {
+                        IconButton(onClick = { expanded = false }) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = "Collapse sync status"
+                            )
+                        }
+                    }
                 }
             }
 
@@ -439,7 +530,7 @@ private fun SyncStatusBanner(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Link,
+                            painter = painterResource(R.drawable.ic_link),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(16.dp)
@@ -450,7 +541,7 @@ private fun SyncStatusBanner(
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                         Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
+                            painter = painterResource(R.drawable.ic_content_copy),
                             contentDescription = "Copy pairing code",
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(14.dp)
@@ -481,7 +572,7 @@ private fun SyncStatusBanner(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.WarningAmber,
+                            imageVector = Icons.Rounded.Warning,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.tertiary,
                             modifier = Modifier.size(18.dp)
@@ -530,7 +621,7 @@ private fun LocalClipboardQuickCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -545,7 +636,7 @@ private fun LocalClipboardQuickCard(
                     text = if (preview.isBlank()) "Copy text or tap Push" else preview,
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -554,7 +645,7 @@ private fun LocalClipboardQuickCard(
                 modifier = Modifier.testTag("push_local_clipboard_button")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Bolt,
+                    painter = painterResource(R.drawable.ic_bolt),
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
@@ -566,167 +657,38 @@ private fun LocalClipboardQuickCard(
 }
 
 @Composable
-private fun ClipboardItemCard(
-    clip: ClipboardItem,
-    isLocalDevice: Boolean,
-    onCopy: () -> Unit,
-    onTogglePin: () -> Unit,
-    onShare: () -> Unit,
-    onDelete: () -> Unit
-) {
-    var expanded by remember(clip.id) { mutableStateOf(false) }
-    val timestampMs = (clip.updatedAt ?: clip.createdAt)?.toDate()?.time
-    val relativeTime = remember(timestampMs) {
-        if (timestampMs == null) "Just now"
-        else DateUtils.getRelativeTimeSpanString(
-            timestampMs,
-            System.currentTimeMillis(),
-            DateUtils.MINUTE_IN_MILLIS
-        ).toString()
-    }
-
+private fun EmptyFilteredCard(onClearFilters: () -> Unit) {
     Surface(
-        onClick = { expanded = !expanded },
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(16.dp),
-        tonalElevation = if (clip.pinned) 4.dp else 1.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("clip_card_${clip.id}")
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PhoneAndroid,
-                        contentDescription = "Android device",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = if (isLocalDevice) "${clip.sourceDeviceName} (This device)" else clip.sourceDeviceName,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(6.dp)
-                    ) {
-                        Text(
-                            text = clip.parsedType.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-                Text(
-                    text = relativeTime,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(end = 6.dp)
-                )
-            }
-
-            val image = clip.imageBytes
-            if (image != null) {
-                val thumbnail = remember(clip.id, clip.contentHash) {
-                    ImageClipCodec.decodeSampled(image, 720)?.asImageBitmap()
-                }
-                if (thumbnail != null) {
-                    Image(
-                        bitmap = thumbnail,
-                        contentDescription = "Copied image",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = if (expanded) 480.dp else 200.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                    )
-                } else {
-                    Text("Image can't be shown", style = MaterialTheme.typography.bodySmall)
-                }
-            } else Text(
-                text = clip.content,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = if (clip.parsedType == ClipContentType.CODE || clip.parsedType == ClipContentType.OTP || clip.parsedType == ClipContentType.URL) {
-                        MonoFontFamily
-                    } else {
-                        MaterialTheme.typography.bodyMedium.fontFamily
-                    }
-                ),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = if (expanded) Int.MAX_VALUE else 4,
-                overflow = TextOverflow.Ellipsis
+            Icon(
+                imageVector = Icons.Rounded.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(32.dp)
             )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Text(
+                text = "No matching clips",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "No clips match your current search or filter.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedButton(
+                onClick = onClearFilters,
+                modifier = Modifier.testTag("clear_filters_button")
             ) {
-                FilledTonalButton(
-                    onClick = onCopy,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    modifier = Modifier.testTag("copy_clip_button_${clip.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Copy")
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onTogglePin,
-                        modifier = Modifier.testTag("pin_clip_button_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = if (clip.pinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
-                            contentDescription = if (clip.pinned) "Unpin clip" else "Pin clip",
-                            tint = if (clip.pinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onShare,
-                        modifier = Modifier.testTag("share_clip_button_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Share,
-                            contentDescription = "Share clip",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier.testTag("delete_clip_button_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Delete clip",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
+                Text("Clear filters")
             }
         }
     }
@@ -756,7 +718,7 @@ private fun EmptyClipsCard(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.ContentPasteGo,
+                    painter = painterResource(R.drawable.ic_content_paste_go),
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(28.dp)

@@ -43,3 +43,32 @@ export async function toPngBlob(bytes) {
   canvas.getContext("2d").drawImage(bitmap, 0, 0);
   return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
 }
+
+/** Small JPEG thumbnail (<=256px, <=24 KB) stored inline in the clip doc. Null if it can't fit. */
+export async function encodeThumbnail(bytesOrBlob, maxDimension = 256, maxBytes = 24_000) {
+  try {
+    const blob = bytesOrBlob instanceof Blob
+      ? bytesOrBlob
+      : new Blob([bytesOrBlob], { type: C.imageMimeType(bytesOrBlob) });
+    const bitmap = await createImageBitmap(blob);
+    let scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
+    for (let step = 0; step < 4; step++) {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.7, 0.5, 0.35]) {
+        const out = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+        if (out && out.size <= maxBytes) return new Uint8Array(await out.arrayBuffer());
+      }
+      scale *= 0.7;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+

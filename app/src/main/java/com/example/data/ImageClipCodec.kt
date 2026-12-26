@@ -78,6 +78,32 @@ object ImageClipCodec {
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
     }.getOrNull()
 
+    /** Produces a tiny JPEG thumbnail (<= 24 KB) stored inline in clip documents. */
+    fun encodeThumbnail(bytes: ByteArray, maxDimension: Int = 256, maxBytes: Int = 24_000): ByteArray? {
+        val decoded = decodeSampled(bytes, maxDimension) ?: return null
+        val scale = scaleToFit(decoded.width, decoded.height, maxDimension)
+        val scaled = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                decoded,
+                (decoded.width * scale).roundToInt().coerceAtLeast(1),
+                (decoded.height * scale).roundToInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            decoded
+        }
+        return runCatching {
+            for (quality in intArrayOf(70, 52, 36, 24)) {
+                val out = ByteArrayOutputStream().use {
+                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, it)
+                    it.toByteArray()
+                }
+                if (out.size <= maxBytes) return out
+            }
+            null
+        }.getOrNull()
+    }
+
     private fun compress(bitmap: Bitmap, transparent: Boolean, quality: Int): ByteArray {
         val format = when {
             !transparent -> Bitmap.CompressFormat.JPEG

@@ -3,9 +3,6 @@ package com.example.ui
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
-import com.example.data.ImageClipCodec
-import com.example.sync.SharedImageStore
-import kotlinx.coroutines.withContext
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,21 +11,26 @@ import com.example.data.ClipContentType
 import com.example.data.ClipboardItem
 import com.example.data.ClipboardRepository
 import com.example.data.DevicePreferences
-import com.example.data.LocalSyncConfig
-import com.example.data.SyncDevice
 import com.example.data.ForwardedMessage
+import com.example.data.ImageClipCodec
+import com.example.data.LocalSyncConfig
 import com.example.data.MessageRepository
 import com.example.data.MessageSource
-import com.example.sync.MessageForwardingStatus
+import com.example.data.PendingClipQueue
+import com.example.data.SyncDevice
 import com.example.sync.BridgeDiagnosticState
 import com.example.sync.ClipContentReader
 import com.example.sync.ClipboardSyncService
 import com.example.sync.LocalClip
+import com.example.sync.MessageForwardingStatus
+import com.example.sync.SharedImageStore
 import com.example.sync.ShizukuBridge
 import com.example.sync.newClipData
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -40,6 +42,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -50,11 +53,18 @@ sealed interface UiState<out T> {
 enum class ClipFilter(val label: String) {
     ALL("All"),
     PINNED("Pinned"),
+    TEXT("Text"),
     URL("Links"),
     CODE("Code"),
     OTP("OTP"),
     IMAGES("Images")
 }
+
+data class SnackbarEvent(
+    val message: String,
+    val actionLabel: String? = null,
+    val onAction: (() -> Unit)? = null
+)
 
 class MainViewModel(
     private val repository: ClipboardRepository,
@@ -74,8 +84,12 @@ class MainViewModel(
     private val _localClipboardPreview = MutableStateFlow("")
     val localClipboardPreview: StateFlow<String> = _localClipboardPreview.asStateFlow()
 
-    private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
-    val snackbarMessages = _snackbarMessages.asSharedFlow()
+    private val _snackbarEvents = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 8)
+    val snackbarEvents = _snackbarEvents.asSharedFlow()
+
+    /** Temporarily hidden clips awaiting Undo Snackbar timeout before remote deletion. */
+    private val pendingDeletedIds = MutableStateFlow<Set<String>>(emptySet())
+    private val pendingDeleteJobs = mutableMapOf<String, Job>()
 
     val localConfig: StateFlow<LocalSyncConfig> = preferences.configFlow
         .stateIn(
@@ -84,7 +98,7 @@ class MainViewModel(
             initialValue = LocalSyncConfig(roomKey = roomKey)
         )
 
-    private val rawClipsState: StateFlow<UiState<List<ClipboardItem>>> = repository.observeClips(roomKey)
+    private val rawClipsState: StateFlow<UiState<List<ClipboardItem>>> = repository.observeClipsShared(roomKey)
         .map<List<ClipboardItem>, UiState<List<ClipboardItem>>> { UiState.Success(it) }
         .catch { error ->
             val firestoreError = generateSequence(error) { it.cause }
@@ -101,8 +115,49 @@ class MainViewModel(
             initialValue = UiState.Loading
         )
 
-    val filteredClipsState: StateFlow<UiState<List<ClipboardItem>>> = combine(
+    private val visibleClipsState: StateFlow<UiState<List<ClipboardItem>>> = combine(
         rawClipsState,
+        pendingDeletedIds
+    ) { state, hidden ->
+        when (state) {
+            is UiState.Success -> if (hidden.isEmpty()) state else UiState.Success(state.data.filterNot { it.id in hidden })
+            else -> state
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading
+    )
+
+    val hasAnyClips: StateFlow<Boolean> = visibleClipsState
+        .map { (it as? UiState.Success)?.data?.isNotEmpty() == true }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = false
+        )
+
+    val filterCounts: StateFlow<Map<ClipFilter, Int>> = visibleClipsState
+        .map { state ->
+            val items = (state as? UiState.Success)?.data ?: return@map emptyMap()
+            buildMap {
+                put(ClipFilter.ALL, items.size)
+                put(ClipFilter.PINNED, items.count { it.pinned })
+                put(ClipFilter.TEXT, items.count { !it.isImage && it.parsedType == ClipContentType.TEXT })
+                put(ClipFilter.URL, items.count { it.parsedType == ClipContentType.URL })
+                put(ClipFilter.CODE, items.count { it.parsedType == ClipContentType.CODE })
+                put(ClipFilter.OTP, items.count { it.parsedType == ClipContentType.OTP })
+                put(ClipFilter.IMAGES, items.count { it.isImage })
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyMap()
+        )
+
+    val filteredClipsState: StateFlow<UiState<List<ClipboardItem>>> = combine(
+        visibleClipsState,
         _searchQuery,
         _activeFilter
     ) { state, query, filter ->
@@ -115,6 +170,7 @@ class MainViewModel(
                     val matchesFilter = when (filter) {
                         ClipFilter.ALL -> true
                         ClipFilter.PINNED -> item.pinned
+                        ClipFilter.TEXT -> !item.isImage && item.parsedType == ClipContentType.TEXT
                         ClipFilter.URL -> item.parsedType == ClipContentType.URL
                         ClipFilter.CODE -> item.parsedType == ClipContentType.CODE
                         ClipFilter.OTP -> item.parsedType == ClipContentType.OTP
@@ -151,6 +207,10 @@ class MainViewModel(
             initialValue = UiState.Loading
         )
 
+    private fun emitMessage(message: String) {
+        _snackbarEvents.tryEmit(SnackbarEvent(message))
+    }
+
     fun initialize(context: Context) {
         refreshBridgeState(context)
         refreshLocalClipboardPreview(context)
@@ -177,6 +237,11 @@ class MainViewModel(
 
     fun updateFilter(filter: ClipFilter) {
         _activeFilter.value = filter
+    }
+
+    fun clearFilters() {
+        _searchQuery.value = ""
+        _activeFilter.value = ClipFilter.ALL
     }
 
     fun refreshBridgeState(context: Context, message: String? = null) {
@@ -206,16 +271,17 @@ class MainViewModel(
         refreshLocalClipboardPreview(context)
         val text = _localClipboardPreview.value
         if (text.isBlank()) {
-            _snackbarMessages.tryEmit("System clipboard is currently empty")
+            emitMessage("System clipboard is currently empty")
             return
         }
-        pushClipText(text)
+        pushClipText(context, text)
     }
 
-    fun pushClipText(content: String) {
+    fun pushClipText(context: Context, content: String) {
+        val appContext = context.applicationContext
         val trimmed = content.trim()
         if (trimmed.isEmpty()) {
-            _snackbarMessages.tryEmit("Clip content cannot be empty")
+            emitMessage("Clip content cannot be empty")
             return
         }
         viewModelScope.launch {
@@ -228,11 +294,16 @@ class MainViewModel(
             )
             if (result.isSuccess) {
                 preferences.setLastSyncedHash(ClipClassifier.sha256Hex(trimmed))
-                _snackbarMessages.emit("Synced to paired devices")
+                emitMessage("Synced to paired devices")
             } else {
-                _snackbarMessages.emit(
-                    result.exceptionOrNull()?.localizedMessage ?: "Failed to sync clip"
+                PendingClipQueue(appContext).enqueue(
+                    roomKey = roomKey,
+                    hash = ClipClassifier.sha256Hex(trimmed),
+                    content = trimmed,
+                    sourceDeviceId = config.deviceId,
+                    sourceDeviceName = config.deviceName
                 )
+                emitMessage("Offline — queued to sync when reconnected")
             }
         }
     }
@@ -240,39 +311,51 @@ class MainViewModel(
     fun pushImage(context: Context, uri: Uri) {
         val appContext = context.applicationContext
         viewModelScope.launch {
-            _snackbarMessages.emit("Sending image…")
+            emitMessage("Sending image…")
             val bytes = withContext(Dispatchers.IO) { ImageClipCodec.encodeForSync(appContext, uri) }
             if (bytes == null) {
-                _snackbarMessages.emit("Couldn't read that image")
+                emitMessage("Couldn't read that image")
                 return@launch
             }
             val config = preferences.getSnapshot()
             val result = repository.pushImage(roomKey, bytes, config.deviceId, config.deviceName)
-            _snackbarMessages.emit(
+            emitMessage(
                 if (result.isSuccess) "Image synced to paired devices"
                 else result.exceptionOrNull()?.localizedMessage ?: "Failed to sync image"
             )
         }
     }
 
+    suspend fun loadFullImage(clip: ClipboardItem): ByteArray? =
+        repository.loadFullImageBytes(roomKey, clip)
+
     /** Copies a clip (text or image) from the history onto this device's clipboard. */
     fun copyClip(context: Context, clip: ClipboardItem) {
-        val image = clip.imageBytes
-        if (image == null) {
-            copyToLocalClipboard(context, clip.content, "Copied from ${clip.sourceDeviceName}")
+        val appContext = context.applicationContext
+        if (!clip.isImage) {
+            copyToLocalClipboard(appContext, clip.content, "Copied from ${clip.sourceDeviceName}")
             return
         }
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        runCatching { cm.setPrimaryClip(SharedImageStore.clipDataFor(context.applicationContext, image)) }
-            .onSuccess { _snackbarMessages.tryEmit("Image copied from ${clip.sourceDeviceName}") }
-            .onFailure { _snackbarMessages.tryEmit("Couldn't copy image") }
+        viewModelScope.launch {
+            val image = repository.loadFullImageBytes(roomKey, clip)
+            if (image == null) {
+                emitMessage("Couldn't load image")
+                return@launch
+            }
+            withContext(Dispatchers.Main) {
+                val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                runCatching { cm.setPrimaryClip(SharedImageStore.clipDataFor(appContext, image)) }
+                    .onSuccess { emitMessage("Image copied from ${clip.sourceDeviceName}") }
+                    .onFailure { emitMessage("Couldn't copy image") }
+            }
+        }
     }
 
     fun copyToLocalClipboard(context: Context, content: String, label: String = "Copied to clipboard") {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(newClipData(content))
         _localClipboardPreview.value = content
-        _snackbarMessages.tryEmit(label)
+        emitMessage(label)
         viewModelScope.launch {
             preferences.setLastSyncedHash(ClipClassifier.sha256Hex(content))
         }
@@ -282,23 +365,40 @@ class MainViewModel(
         viewModelScope.launch {
             val result = repository.togglePin(roomKey, clip.id, !clip.pinned)
             if (result.isFailure) {
-                _snackbarMessages.emit(
-                    result.exceptionOrNull()?.localizedMessage ?: "Unable to update pin"
-                )
+                emitMessage(result.exceptionOrNull()?.localizedMessage ?: "Unable to update pin")
             }
         }
     }
 
-    fun deleteClip(clipId: String) {
-        viewModelScope.launch {
-            val result = repository.deleteClip(roomKey, clipId)
-            if (result.isSuccess) {
-                _snackbarMessages.emit("Clip removed")
-            } else {
-                _snackbarMessages.emit(
-                    result.exceptionOrNull()?.localizedMessage ?: "Failed to delete clip"
-                )
-            }
+    /** Soft-hides the clip and offers an Undo snackbar before deleting remotely. */
+    fun deleteClipWithUndo(clipId: String) {
+        if (clipId in pendingDeletedIds.value) return
+        pendingDeletedIds.value = pendingDeletedIds.value + clipId
+        val job = viewModelScope.launch {
+            delay(UNDO_DELETE_DELAY_MS)
+            commitDelete(clipId)
+        }
+        pendingDeleteJobs[clipId] = job
+        _snackbarEvents.tryEmit(
+            SnackbarEvent(
+                message = "Clip deleted",
+                actionLabel = "Undo",
+                onAction = { undoDelete(clipId) }
+            )
+        )
+    }
+
+    private fun undoDelete(clipId: String) {
+        pendingDeleteJobs.remove(clipId)?.cancel()
+        pendingDeletedIds.value = pendingDeletedIds.value - clipId
+    }
+
+    private suspend fun commitDelete(clipId: String) {
+        pendingDeleteJobs.remove(clipId)
+        val result = repository.deleteClip(roomKey, clipId)
+        pendingDeletedIds.value = pendingDeletedIds.value - clipId
+        if (result.isFailure) {
+            emitMessage(result.exceptionOrNull()?.localizedMessage ?: "Failed to delete clip")
         }
     }
 
@@ -306,12 +406,12 @@ class MainViewModel(
         viewModelScope.launch {
             val result = repository.clearUnpinnedClips(roomKey)
             result.onSuccess { count ->
-                _snackbarMessages.emit(
+                emitMessage(
                     if (count == 0) "No unpinned clips to clear"
                     else "Cleared $count unpinned clips"
                 )
             }.onFailure { err ->
-                _snackbarMessages.emit(err.localizedMessage ?: "Failed to clear clips")
+                emitMessage(err.localizedMessage ?: "Failed to clear clips")
             }
         }
     }
@@ -331,7 +431,7 @@ class MainViewModel(
                 backgroundMode = diag.activeMode
             )
             if (res.isSuccess) {
-                _snackbarMessages.emit("Device renamed to $cleaned")
+                emitMessage("Device renamed to $cleaned")
             }
         }
     }
@@ -357,9 +457,7 @@ class MainViewModel(
     }
 
     fun setNotifyIncoming(enabled: Boolean) {
-        viewModelScope.launch {
-            preferences.setNotifyIncoming(enabled)
-        }
+        viewModelScope.launch { preferences.setNotifyIncoming(enabled) }
     }
 
     fun setForwardSms(enabled: Boolean) {
@@ -405,31 +503,27 @@ class MainViewModel(
                     canReply = false
                 )
                 MessageForwardingStatus.noteForwarded()
-                _snackbarMessages.emit("Test message sent. It should appear in Chrome now.")
+                emitMessage("Test message sent. It should appear in Chrome now.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 MessageForwardingStatus.noteError(e)
-                _snackbarMessages.emit("Test failed: ${MessageForwardingStatus.describe(e)}")
+                emitMessage("Test failed: ${MessageForwardingStatus.describe(e)}")
             }
         }
     }
 
     fun setAutoCopyIncoming(enabled: Boolean) {
-        viewModelScope.launch {
-            preferences.setAutoCopyIncoming(enabled)
-        }
+        viewModelScope.launch { preferences.setAutoCopyIncoming(enabled) }
     }
 
     fun deleteDevice(deviceId: String) {
         viewModelScope.launch {
             val result = repository.deleteDevice(roomKey, deviceId)
             if (result.isSuccess) {
-                _snackbarMessages.emit("Device removed from pairing room")
+                emitMessage("Device removed from pairing room")
             } else {
-                _snackbarMessages.emit(
-                    result.exceptionOrNull()?.localizedMessage ?: "Failed to remove device"
-                )
+                emitMessage(result.exceptionOrNull()?.localizedMessage ?: "Failed to remove device")
             }
         }
     }
@@ -437,7 +531,7 @@ class MainViewModel(
     fun createNewPairingRoom() {
         viewModelScope.launch {
             val updated = preferences.createNewPairingRoom()
-            _snackbarMessages.emit("New pairing code: ${updated.pairingCode}")
+            emitMessage("New pairing code: ${updated.pairingCode}")
         }
     }
 
@@ -445,11 +539,11 @@ class MainViewModel(
         viewModelScope.launch {
             val result = preferences.joinPairingRoom(rawCode)
             result.onSuccess { updated ->
-                _snackbarMessages.emit("Joined pairing code ${updated.pairingCode}")
+                emitMessage("Joined pairing code ${updated.pairingCode}")
             }.onFailure { err ->
                 val msg = err.message ?: "Invalid pairing code"
                 onError(msg)
-                _snackbarMessages.emit(msg)
+                emitMessage(msg)
             }
         }
     }
@@ -465,7 +559,7 @@ class MainViewModel(
         viewModelScope.launch {
             if (!ShizukuBridge.isShizukuRunning()) {
                 refreshBridgeState(context, "Open Shizuku app and start the service first.")
-                _snackbarMessages.emit("Shizuku service is not running")
+                emitMessage("Shizuku service is not running")
                 return@launch
             }
             if (!ShizukuBridge.hasShizukuPermission()) {
@@ -475,7 +569,7 @@ class MainViewModel(
             val result = ShizukuBridge.grantBackgroundClipboardViaShizuku(context)
             result.onSuccess { msg ->
                 refreshBridgeState(context, msg)
-                _snackbarMessages.emit(msg)
+                emitMessage(msg)
                 val config = preferences.getSnapshot()
                 if (config.autoSyncEnabled) {
                     ClipboardSyncService.start(context.applicationContext)
@@ -491,7 +585,7 @@ class MainViewModel(
             }.onFailure { err ->
                 val msg = err.localizedMessage ?: "Failed to grant background access via Shizuku"
                 refreshBridgeState(context, msg)
-                _snackbarMessages.emit(msg)
+                emitMessage(msg)
             }
         }
     }
@@ -506,13 +600,22 @@ class MainViewModel(
                 else -> "Shizuku connected; clipboard is currently empty"
             }
             refreshBridgeState(context, message)
-            _snackbarMessages.emit(message)
+            emitMessage(message)
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        // Commit any pending deletes if the screen/ViewModel is torn down before Undo expires.
+        pendingDeleteJobs.keys.toList().forEach { id ->
+            pendingDeleteJobs.remove(id)?.cancel()
         }
     }
 
     private companion object {
         const val TAG = "MainViewModel"
         const val STOP_TIMEOUT_MILLIS = 5000L
+        const val UNDO_DELETE_DELAY_MS = 4500L
         const val IMAGE_PREVIEW = "[Image]"
     }
 }

@@ -8,7 +8,11 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><img src="icons/icon32.png" alt=""> ClipBridge</div>
+    <div class="brand">
+      <img src="icons/icon32.png" alt="">
+      <span>ClipBridge</span>
+      <span id="sync-dot" class="sync-dot" data-status="paused" title="Paused" aria-label="Sync status" hidden></span>
+    </div>
     <div class="top-actions">
       <button id="show-qr" class="chip" type="button" title="Show pairing QR code" hidden></button>
       <button id="open-settings" class="chip ghost" type="button" title="Settings" hidden>⚙</button>
@@ -40,18 +44,24 @@
       </div>
     </div>
     <div class="toolbar">
-      <input id="search" type="search" placeholder="Search…">
-      <select id="filter" aria-label="Filter">
-        <option value="all">All</option>
-        <option value="messages">Messages</option>
-        <option value="pinned">Pinned</option>
-        <option value="URL">Links</option>
-        <option value="CODE">Code</option>
-        <option value="image">Images</option>
-      </select>
+      <input id="search" type="search" placeholder="Search… (/ to focus)">
+      <button id="clear-unpinned" class="chip ghost danger" type="button" title="Delete all unpinned clips">Clear</button>
+    </div>
+    <div id="filter-tabs" class="filter-tabs" role="tablist" aria-label="Filter feed">
+      <button type="button" class="pill active" role="tab" aria-selected="true" data-filter="all">All</button>
+      <button type="button" class="pill" role="tab" aria-selected="false" data-filter="messages">Messages <span id="msg-badge" class="unread-badge" hidden>0</span></button>
+      <button type="button" class="pill" role="tab" aria-selected="false" data-filter="pinned">Pinned</button>
+      <button type="button" class="pill" role="tab" aria-selected="false" data-filter="TEXT">Text</button>
+      <button type="button" class="pill" role="tab" aria-selected="false" data-filter="URL">Links</button>
+      <button type="button" class="pill" role="tab" aria-selected="false" data-filter="CODE">Code</button>
+      <button type="button" class="pill" role="tab" aria-selected="false" data-filter="OTP">OTP</button>
+      <button type="button" class="pill" role="tab" aria-selected="false" data-filter="image">Images</button>
     </div>
     <ul id="clips" class="clips"></ul>
-    <p id="empty" class="empty" hidden>No clips or messages yet. Copy something here or on your phone.</p>
+    <div id="empty" class="empty" hidden>
+      <p id="empty-text">No clips or messages yet. Copy something here or on your phone.</p>
+      <button id="clear-filters" type="button" hidden>Clear filters</button>
+    </div>
   </section>
 
   <section id="view-settings" hidden>

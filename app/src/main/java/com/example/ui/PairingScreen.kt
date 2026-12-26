@@ -19,11 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AddLink
-import androidx.compose.material.icons.rounded.ContentPasteGo
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -103,7 +99,7 @@ fun PairingScreen(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            imageVector = Icons.Rounded.ContentPasteGo,
+                            painter = painterResource(R.drawable.ic_content_paste_go),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(24.dp)
@@ -155,7 +151,7 @@ fun PairingScreen(
                     .height(52.dp)
                     .testTag("create_pairing_code_button")
             ) {
-                Icon(Icons.Rounded.AddLink, contentDescription = null, modifier = Modifier.size(20.dp))
+                Icon(painter = painterResource(R.drawable.ic_add_link), contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Create Pairing Code", style = MaterialTheme.typography.titleSmall)
             }
@@ -221,7 +217,7 @@ fun PairingScreen(
                             .height(48.dp)
                             .testTag("join_pairing_code_button")
                     ) {
-                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(painter = painterResource(R.drawable.ic_link), contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Join with Code")
                     }
@@ -242,7 +238,7 @@ fun PairingScreen(
                             .fillMaxWidth()
                             .testTag("scan_pairing_qr_button")
                     ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(painter = painterResource(R.drawable.ic_qr_code_scanner), contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Scan QR Code")
                     }

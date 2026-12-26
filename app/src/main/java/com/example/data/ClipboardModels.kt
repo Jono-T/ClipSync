@@ -52,15 +52,21 @@ data class ClipboardItem(
     val pinned: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
-    /** Decrypted image, for image clips. Never written to Firestore. */
-    @get:Exclude val imageBytes: ByteArray? = null
+    /** Decrypted image (or thumbnail if [hasExternalBlob] is true). Never written to Firestore. */
+    @get:Exclude val imageBytes: ByteArray? = null,
+    /** True when the full image bytes live in clipBlobs/{id} instead of inline in content. */
+    @get:Exclude val hasExternalBlob: Boolean = false
 ) {
     @get:Exclude
     val parsedType: ClipContentType get() = ClipContentType.fromRaw(contentType)
 
     @get:Exclude
-    val isImage: Boolean get() = imageBytes != null
+    val isImage: Boolean get() = imageBytes != null || contentType == ClipContentType.IMAGE.name
 }
+
+/** Converts a Firestore Timestamp to epoch millis without allocating a java.util.Date. */
+fun timestampMillis(ts: Timestamp?): Long =
+    if (ts == null) 0L else ts.seconds * 1000L + ts.nanoseconds / 1_000_000L
 
 @Keep
 @IgnoreExtraProperties
@@ -158,7 +164,7 @@ object ClipHistoryPolicy {
     ): List<String> {
         val unpinned = clips
             .filter { !it.pinned && it.id.isNotBlank() }
-            .sortedByDescending { (it.updatedAt ?: it.createdAt)?.toDate()?.time ?: 0L }
+            .sortedByDescending { timestampMillis(it.updatedAt ?: it.createdAt) }
         val overflow = linkedSetOf<String>()
         unpinned.drop(maxUnpinned.coerceAtLeast(0)).mapTo(overflow) { it.id }
         unpinned.filter { it.isImage }.drop(maxUnpinnedImages.coerceAtLeast(0)).mapTo(overflow) { it.id }

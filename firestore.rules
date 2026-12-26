@@ -108,6 +108,38 @@ service cloud.firestore {
       allow delete: if isValidRoomKey(roomKey) && isValidId(clipId);
     }
 
+    // Full encrypted image payloads kept out of the main clips list query so initial sync stays fast.
+    match /syncRooms/{roomKey}/clipBlobs/{clipId} {
+      allow get: if isValidRoomKey(roomKey) && isValidId(clipId);
+      allow list: if isValidRoomKey(roomKey);
+
+      allow create: if isValidRoomKey(roomKey) &&
+                       isValidId(clipId) &&
+                       incoming().keys().hasAll(['roomKey', 'payload', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['roomKey', 'payload', 'createdAt', 'updatedAt']) &&
+                       incoming().roomKey == roomKey &&
+                       incoming().payload is string &&
+                       incoming().payload.size() >= 1 &&
+                       incoming().payload.size() <= 950000 &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time;
+
+      allow update: if isValidRoomKey(roomKey) &&
+                       isValidId(clipId) &&
+                       incoming().roomKey == existing().roomKey &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['payload', 'updatedAt']) &&
+                       incoming().payload is string &&
+                       incoming().payload.size() >= 1 &&
+                       incoming().payload.size() <= 950000 &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time;
+
+      allow delete: if isValidRoomKey(roomKey) && isValidId(clipId);
+    }
+
     function isValidDeviceId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128;
     }

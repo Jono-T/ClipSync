@@ -1,8 +1,8 @@
 // Firestore + crypto plumbing shared by the background engine (offscreen.js) and the popup.
 import { initializeApp, deleteApp } from "firebase/app";
 import {
-  getFirestore, connectFirestoreEmulator, collection, doc, query, where, limit,
-  getDocs, getDoc, setDoc, updateDoc, serverTimestamp,
+  getFirestore, connectFirestoreEmulator, collection, doc, query, where,
+  getDocs, getDoc, setDoc, updateDoc, runTransaction, writeBatch, serverTimestamp,
 } from "firebase/firestore";
 import * as C from "./crypto.js";
 import { FIREBASE_CONFIG, FIRESTORE_DATABASE_ID } from "./config.js";
@@ -32,9 +32,14 @@ export function clipsRef(db, roomKey) {
   return collection(db, "syncRooms", roomKey, "clips");
 }
 
-/** Writes a clip, or bumps the existing one with the same keyed hash (same as the Android app). */
-export async function writeClip(db, settings, cipher, encrypted, hash) {
-  const ref = clipsRef(db, cipher.roomKey);
+export function clipBlobsRef(db, roomKey) {
+  return collection(db, "syncRooms", roomKey, "clipBlobs");
+}
+
+/** Writes a clip keyed by contentHash via transaction (atomic dedupe, 1 read instead of query). */
+export async function writeClip(db, settings, cipher, encrypted, hash, externalBlobPayload = null) {
+  const clipRef = doc(clipsRef(db, cipher.roomKey), hash);
+  const blobRef = externalBlobPayload ? doc(clipBlobsRef(db, cipher.roomKey), hash) : null;
   const fields = {
     content: encrypted,
     contentHash: hash,
@@ -43,9 +48,27 @@ export async function writeClip(db, settings, cipher, encrypted, hash) {
     sourceDeviceName: settings.deviceName.slice(0, 100),
     updatedAt: serverTimestamp(),
   };
-  const existing = await getDocs(query(ref, where("contentHash", "==", hash), limit(1)));
-  if (!existing.empty) await updateDoc(existing.docs[0].ref, fields);
-  else await setDoc(doc(ref), { roomKey: cipher.roomKey, ...fields, pinned: false, createdAt: serverTimestamp() });
+  await runTransaction(db, async (tx) => {
+    const existing = await tx.get(clipRef);
+    const existingBlob = blobRef ? await tx.get(blobRef) : null;
+    if (existing.exists()) {
+      tx.update(clipRef, fields);
+    } else {
+      tx.set(clipRef, { roomKey: cipher.roomKey, ...fields, pinned: false, createdAt: serverTimestamp() });
+    }
+    if (blobRef && externalBlobPayload) {
+      if (existingBlob?.exists()) {
+        tx.update(blobRef, { payload: externalBlobPayload, updatedAt: serverTimestamp() });
+      } else {
+        tx.set(blobRef, {
+          roomKey: cipher.roomKey,
+          payload: externalBlobPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  });
 }
 
 export async function sendText(db, settings, cipher, raw) {
@@ -55,6 +78,41 @@ export async function sendText(db, settings, cipher, raw) {
   return text;
 }
 
+/** Fetches and decrypts the full image payload from clipBlobs/{clipId}. */
+export async function loadFullImage(db, cipher, clipId) {
+  const snap = await getDoc(doc(clipBlobsRef(db, cipher.roomKey), clipId));
+  if (!snap.exists()) return null;
+  const payload = snap.data()?.payload;
+  const plain = await cipher.decrypt(payload);
+  return plain?.kind === "image" ? plain.bytes : null;
+}
+
+/** Deletes a clip and its optional external blob atomically. */
+export async function deleteClipWithBlob(db, roomKey, clipId) {
+  const batch = writeBatch(db);
+  batch.delete(doc(clipsRef(db, roomKey), clipId));
+  batch.delete(doc(clipBlobsRef(db, roomKey), clipId));
+  await batch.commit();
+}
+
+/** Deletes all unpinned clips and matching clipBlobs in batches. */
+export async function clearUnpinnedClips(db, roomKey) {
+  const snap = await getDocs(query(clipsRef(db, roomKey), where("pinned", "==", false)));
+  if (snap.empty) return 0;
+  const docs = snap.docs;
+  const chunkSize = 200; // 2 deletes per clip -> 400 ops <= 500 batch limit
+  for (let i = 0; i < docs.length; i += chunkSize) {
+    const batch = writeBatch(db);
+    for (const d of docs.slice(i, i + chunkSize)) {
+      batch.delete(d.ref);
+      batch.delete(doc(clipBlobsRef(db, roomKey), d.id));
+    }
+    await batch.commit();
+  }
+  return docs.length;
+}
+
+/** Updates the device doc directly without a pre-read; falls back to setDoc if missing. */
 export async function registerDevice(db, settings, cipher) {
   const ref = doc(db, "syncRooms", cipher.roomKey, "devices", settings.deviceId);
   const fields = {
@@ -65,9 +123,15 @@ export async function registerDevice(db, settings, cipher) {
     lastSeenAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
-  const existing = await getDoc(ref);
-  if (existing.exists()) await updateDoc(ref, fields);
-  else await setDoc(ref, { roomKey: cipher.roomKey, ...fields, createdAt: serverTimestamp() });
+  try {
+    await updateDoc(ref, fields);
+  } catch (err) {
+    if (err?.code === "not-found") {
+      await setDoc(ref, { roomKey: cipher.roomKey, ...fields, createdAt: serverTimestamp() });
+    } else {
+      throw err;
+    }
+  }
 }
 
 const millis = (ts) => (ts?.toMillis ? ts.toMillis() : 0);
@@ -96,6 +160,7 @@ export async function decodeClips(snap, cipher, cache) {
       kind: v.kind,
       text: v.text,
       bytes: v.bytes,
+      isThumbnail: !!v.isThumbnail,
       type: v.kind === "image" ? "IMAGE" : C.classify(v.text),
     });
   }

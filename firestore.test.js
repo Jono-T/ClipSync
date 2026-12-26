@@ -280,3 +280,24 @@ test("Replies start QUEUED and only move to SENDING, SENT or FAILED", async () =
   await assertFails(ref.update({ payload: "e2:other", updatedAt: now }));
   await assertSucceeds(ref.delete());
 });
+
+test("Encrypted image blobs can be stored separately from clip metadata", async () => {
+  const db = testEnv.unauthenticatedContext().firestore();
+  const now = new Date(Date.now() - 4000);
+  const ref = db.collection(`syncRooms/${ROOM_KEY_A}/clipBlobs`).doc("imagehash");
+  const blob = {
+    roomKey: ROOM_KEY_A,
+    payload: "e2b:" + "A".repeat(1000),
+    createdAt: now,
+    updatedAt: now,
+  };
+  await assertSucceeds(ref.set(blob));
+  await assertSucceeds(ref.update({ payload: "e2b:" + "B".repeat(500), updatedAt: new Date(Date.now() - 1000) }));
+  await assertFails(
+    db.collection(`syncRooms/${ROOM_KEY_A}/clipBlobs`).doc("too_big").set({ ...blob, payload: "e2b:" + "A".repeat(950001) })
+  );
+  await assertFails(
+    db.collection(`syncRooms/${ROOM_KEY_A}/clipBlobs`).doc("extra_field").set({ ...blob, mime: "image/jpeg" })
+  );
+  await assertSucceeds(ref.delete());
+});

@@ -19,13 +19,9 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AdminPanelSettings
-import androidx.compose.material.icons.outlined.ContentPaste
-import androidx.compose.material.icons.outlined.Link
-import androidx.compose.material.icons.rounded.AdminPanelSettings
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -49,7 +45,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -77,8 +72,8 @@ import com.example.ui.ClipboardScreen
 import com.example.ui.DevicesScreen
 import com.example.ui.MainViewModel
 import com.example.ui.PairingScreen
+import com.example.ui.UiState
 import com.example.ui.theme.ClipBridgeTheme
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
@@ -90,14 +85,14 @@ private const val ROUTE_BRIDGE = "bridge"
 private data class NavTab(
     val route: String,
     val labelRes: Int,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector
+    val selectedIconRes: Int,
+    val unselectedIconRes: Int
 )
 
 private val navTabs = listOf(
-    NavTab(ROUTE_CLIPBOARD, R.string.nav_clipboard, Icons.Rounded.ContentPaste, Icons.Outlined.ContentPaste),
-    NavTab(ROUTE_DEVICES, R.string.nav_devices, Icons.Rounded.Link, Icons.Outlined.Link),
-    NavTab(ROUTE_BRIDGE, R.string.nav_bridge, Icons.Rounded.AdminPanelSettings, Icons.Outlined.AdminPanelSettings)
+    NavTab(ROUTE_CLIPBOARD, R.string.nav_clipboard, R.drawable.ic_content_paste, R.drawable.ic_content_paste),
+    NavTab(ROUTE_DEVICES, R.string.nav_devices, R.drawable.ic_link, R.drawable.ic_link),
+    NavTab(ROUTE_BRIDGE, R.string.nav_bridge, R.drawable.ic_admin_panel, R.drawable.ic_admin_panel_outlined)
 )
 
 class MainActivity : ComponentActivity() {
@@ -213,11 +208,9 @@ fun ClipBridgeMainShell(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
                 val preferences = DevicePreferences(app)
                 MainViewModel(
-                    repository = ClipboardRepository(db, preferences::cipherForRoom),
+                    repository = ClipboardRepository.getInstance(app),
                     preferences = preferences,
                     roomKey = roomKey
                 )
@@ -226,6 +219,8 @@ fun ClipBridgeMainShell(
     )
 
     val clipsState by viewModel.filteredClipsState.collectAsStateWithLifecycle()
+    val hasAnyClips by viewModel.hasAnyClips.collectAsStateWithLifecycle()
+    val filterCounts by viewModel.filterCounts.collectAsStateWithLifecycle()
     val devicesState by viewModel.devicesState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val activeFilter by viewModel.activeFilter.collectAsStateWithLifecycle()
@@ -235,13 +230,26 @@ fun ClipBridgeMainShell(
     val serviceRunning by ClipboardSyncService.isRunning.collectAsStateWithLifecycle()
     val lastSyncEvent by ClipboardSyncService.lastEventText.collectAsStateWithLifecycle()
 
+    val deviceModes = remember(devicesState) {
+        (devicesState as? UiState.Success)?.data
+            ?.associate { it.id to it.parsedBackgroundMode }
+            ?: emptyMap()
+    }
+
     LaunchedEffect(roomKey) {
         viewModel.initialize(context)
     }
 
     LaunchedEffect(viewModel) {
-        viewModel.snackbarMessages.collectLatest { message ->
-            snackbarHostState.showSnackbar(message)
+        viewModel.snackbarEvents.collectLatest { event ->
+            val result = snackbarHostState.showSnackbar(
+                message = event.message,
+                actionLabel = event.actionLabel,
+                duration = if (event.actionLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                event.onAction?.invoke()
+            }
         }
     }
 
@@ -327,7 +335,7 @@ fun ClipBridgeMainShell(
                                 onClick = { navigateToTab(tab.route) },
                                 icon = {
                                     Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        painter = painterResource(if (selected) tab.selectedIconRes else tab.unselectedIconRes),
                                         contentDescription = stringResource(tab.labelRes)
                                     )
                                 },
@@ -353,7 +361,7 @@ fun ClipBridgeMainShell(
                                 onClick = { navigateToTab(tab.route) },
                                 icon = {
                                     Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                        painter = painterResource(if (selected) tab.selectedIconRes else tab.unselectedIconRes),
                                         contentDescription = stringResource(tab.labelRes)
                                     )
                                 },
@@ -372,6 +380,9 @@ fun ClipBridgeMainShell(
                     composable(ROUTE_CLIPBOARD) {
                         ClipboardScreen(
                             clipsState = clipsState,
+                            hasAnyClips = hasAnyClips,
+                            filterCounts = filterCounts,
+                            deviceModes = deviceModes,
                             searchQuery = searchQuery,
                             activeFilter = activeFilter,
                             localConfig = localConfig,
@@ -381,15 +392,17 @@ fun ClipBridgeMainShell(
                             serviceRunning = serviceRunning,
                             onSearchChange = viewModel::updateSearchQuery,
                             onFilterChange = viewModel::updateFilter,
+                            onClearFilters = viewModel::clearFilters,
                             onPushLocalClipboard = { viewModel.pushLocalClipboard(context) },
-                            onAddManualClip = viewModel::pushClipText,
+                            onAddManualClip = { text -> viewModel.pushClipText(context, text) },
                             onSendImage = { uri -> viewModel.pushImage(context, uri) },
+                            onLoadFullImage = viewModel::loadFullImage,
                             onCopyClip = { clip -> viewModel.copyClip(context, clip) },
                             onCopyPairingCode = {
                                 viewModel.copyToLocalClipboard(context, localConfig.pairingCode, "Pairing code copied")
                             },
                             onTogglePin = viewModel::togglePin,
-                            onDeleteClip = { clip -> viewModel.deleteClip(clip.id) },
+                            onDeleteClip = { clip -> viewModel.deleteClipWithUndo(clip.id) },
                             onClearUnpinned = viewModel::clearUnpinnedClips,
                             onToggleService = { enabled ->
                                 viewModel.setAutoSyncEnabled(context, enabled)

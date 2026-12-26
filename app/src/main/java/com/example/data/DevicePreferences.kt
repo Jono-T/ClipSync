@@ -72,7 +72,7 @@ class DevicePreferences(context: Context) {
             LocalSyncConfig(
                 deviceId = prefs[Keys.DEVICE_ID] ?: "",
                 deviceName = prefs[Keys.DEVICE_NAME] ?: defaultDeviceName(),
-                pairingCode = prefs[Keys.PAIRING_CODE] ?: "",
+                pairingCode = SecretProtector.decrypt(prefs[Keys.PAIRING_CODE] ?: ""),
                 roomKey = prefs[Keys.ROOM_KEY] ?: "",
                 autoSyncEnabled = prefs[Keys.AUTO_SYNC_ENABLED] ?: true,
                 autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
@@ -103,7 +103,7 @@ class DevicePreferences(context: Context) {
         return LocalSyncConfig(
             deviceId = id,
             deviceName = prefs[Keys.DEVICE_NAME] ?: defaultDeviceName(),
-            pairingCode = prefs[Keys.PAIRING_CODE] ?: "",
+            pairingCode = SecretProtector.decrypt(prefs[Keys.PAIRING_CODE] ?: ""),
             roomKey = prefs[Keys.ROOM_KEY] ?: "",
             autoSyncEnabled = prefs[Keys.AUTO_SYNC_ENABLED] ?: true,
             autoCopyIncoming = prefs[Keys.AUTO_COPY_INCOMING] ?: true,
@@ -119,14 +119,16 @@ class DevicePreferences(context: Context) {
         val code = PairingCodeHelper.generateCode()
         val normalized = PairingCodeHelper.normalizeCode(code)!!
         val secrets = deriveSecrets(normalized)
+        val wrappedCode = SecretProtector.encrypt(code)
+        val wrappedSecret = SecretProtector.encrypt(secrets.masterSecretHex)
         appContext.clipBridgeDataStore.edit { prefs ->
             prefs[Keys.DEVICE_ID] = deviceId
             if (prefs[Keys.DEVICE_NAME].isNullOrBlank()) {
                 prefs[Keys.DEVICE_NAME] = defaultDeviceName()
             }
-            prefs[Keys.PAIRING_CODE] = code
+            prefs[Keys.PAIRING_CODE] = wrappedCode
             prefs[Keys.ROOM_KEY] = secrets.roomKey
-            prefs[Keys.ROOM_SECRET] = secrets.masterSecretHex
+            prefs[Keys.ROOM_SECRET] = wrappedSecret
             prefs[Keys.LAST_SYNCED_HASH] = ""
         }
         return getSnapshot()
@@ -138,14 +140,16 @@ class DevicePreferences(context: Context) {
         val formatted = PairingCodeHelper.formatDisplay(normalized)
         val secrets = deriveSecrets(normalized)
         val deviceId = ensureDeviceId()
+        val wrappedCode = SecretProtector.encrypt(formatted)
+        val wrappedSecret = SecretProtector.encrypt(secrets.masterSecretHex)
         appContext.clipBridgeDataStore.edit { prefs ->
             prefs[Keys.DEVICE_ID] = deviceId
             if (prefs[Keys.DEVICE_NAME].isNullOrBlank()) {
                 prefs[Keys.DEVICE_NAME] = defaultDeviceName()
             }
-            prefs[Keys.PAIRING_CODE] = formatted
+            prefs[Keys.PAIRING_CODE] = wrappedCode
             prefs[Keys.ROOM_KEY] = secrets.roomKey
-            prefs[Keys.ROOM_SECRET] = secrets.masterSecretHex
+            prefs[Keys.ROOM_SECRET] = wrappedSecret
             prefs[Keys.LAST_SYNCED_HASH] = ""
         }
         return Result.success(getSnapshot())
@@ -164,8 +168,9 @@ class DevicePreferences(context: Context) {
     suspend fun cipherForRoom(roomKey: String): ClipCipher? {
         migrateToEncryptedRoomIfNeeded()
         val prefs = appContext.clipBridgeDataStore.data.first()
-        val secret = prefs[Keys.ROOM_SECRET]
-        if (secret.isNullOrBlank() || prefs[Keys.ROOM_KEY] != roomKey) return null
+        val storedSecret = prefs[Keys.ROOM_SECRET] ?: return null
+        val secret = SecretProtector.decrypt(storedSecret)
+        if (secret.isBlank() || prefs[Keys.ROOM_KEY] != roomKey) return null
         return RoomCrypto.cipherFor(
             RoomCrypto.RoomSecrets(roomKey, secret),
             encode = { Base64.encodeToString(it, Base64.NO_WRAP) },
@@ -175,27 +180,43 @@ class DevicePreferences(context: Context) {
 
     /**
      * Devices paired before end-to-end encryption only stored the old SHA-256(code) room key.
-     * Re-derive the encrypted room from the stored pairing code once, so they move to the new
-     * room without re-pairing. The old room (and its plaintext history) is left untouched.
+     * Re-derive the encrypted room from the stored pairing code once, and wrap any plaintext
+     * secret/pairing code with Android Keystore AES-GCM.
      */
     private suspend fun migrateToEncryptedRoomIfNeeded() {
-        if (!needsMigration(appContext.clipBridgeDataStore.data.first())) return
+        if (migrationChecked) return
         migrationLock.withLock {
+            if (migrationChecked) return
             val prefs = appContext.clipBridgeDataStore.data.first()
-            if (!needsMigration(prefs)) return
-            val normalized = PairingCodeHelper.normalizeCode(prefs[Keys.PAIRING_CODE].orEmpty())
-            val secrets = normalized?.let { deriveSecrets(it) }
-            appContext.clipBridgeDataStore.edit { edit ->
-                if (secrets == null) {
-                    Log.w(TAG, "Stored pairing code is unusable; unpairing so the user can pair again")
-                    edit.remove(Keys.PAIRING_CODE)
-                    edit.remove(Keys.ROOM_KEY)
-                } else {
-                    edit[Keys.ROOM_KEY] = secrets.roomKey
-                    edit[Keys.ROOM_SECRET] = secrets.masterSecretHex
+            if (needsMigration(prefs)) {
+                val rawCode = SecretProtector.decrypt(prefs[Keys.PAIRING_CODE].orEmpty())
+                val normalized = PairingCodeHelper.normalizeCode(rawCode)
+                val secrets = normalized?.let { deriveSecrets(it) }
+                appContext.clipBridgeDataStore.edit { edit ->
+                    if (secrets == null) {
+                        Log.w(TAG, "Stored pairing code is unusable; unpairing so the user can pair again")
+                        edit.remove(Keys.PAIRING_CODE)
+                        edit.remove(Keys.ROOM_KEY)
+                    } else {
+                        edit[Keys.PAIRING_CODE] = SecretProtector.encrypt(PairingCodeHelper.formatDisplay(normalized))
+                        edit[Keys.ROOM_KEY] = secrets.roomKey
+                        edit[Keys.ROOM_SECRET] = SecretProtector.encrypt(secrets.masterSecretHex)
+                    }
+                    edit.remove(Keys.LAST_SYNCED_HASH)
                 }
-                edit.remove(Keys.LAST_SYNCED_HASH)
+            } else {
+                val storedSecret = prefs[Keys.ROOM_SECRET].orEmpty()
+                val storedCode = prefs[Keys.PAIRING_CODE].orEmpty()
+                val wrapSecret = storedSecret.isNotBlank() && !SecretProtector.isEncrypted(storedSecret)
+                val wrapCode = storedCode.isNotBlank() && !SecretProtector.isEncrypted(storedCode)
+                if (wrapSecret || wrapCode) {
+                    appContext.clipBridgeDataStore.edit { edit ->
+                        if (wrapSecret) edit[Keys.ROOM_SECRET] = SecretProtector.encrypt(storedSecret)
+                        if (wrapCode) edit[Keys.PAIRING_CODE] = SecretProtector.encrypt(storedCode)
+                    }
+                }
             }
+            migrationChecked = true
         }
     }
 
@@ -209,6 +230,8 @@ class DevicePreferences(context: Context) {
         const val TAG = "DevicePreferences"
         // DataStore is process-wide, so the migration guard must be too.
         val migrationLock = Mutex()
+        @Volatile
+        var migrationChecked = false
     }
 
     suspend fun setDeviceName(name: String) {

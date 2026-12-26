@@ -19,13 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -114,7 +111,7 @@ fun BridgeSetupScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.AdminPanelSettings,
+                                painter = painterResource(R.drawable.ic_admin_panel),
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary
                             )
@@ -224,7 +221,7 @@ fun BridgeSetupScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Terminal,
+                            painter = painterResource(R.drawable.ic_terminal),
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )
@@ -379,7 +376,7 @@ fun BridgeSetupScreen(
                             modifier = Modifier.testTag("leave_pairing_room_button")
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                painter = painterResource(R.drawable.ic_logout),
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -410,7 +407,7 @@ private fun DiagnosticRow(label: String, value: String, ok: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
-                imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
                 contentDescription = null,
                 tint = if (ok) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
                 modifier = Modifier.size(16.dp)
@@ -454,7 +451,7 @@ private fun AdbCommandBlock(
                 onClick = onCopy,
                 modifier = Modifier.testTag(tag)
             ) {
-                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Icon(painter = painterResource(R.drawable.ic_content_copy), contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Copy Command")
             }

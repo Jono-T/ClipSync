@@ -120,6 +120,14 @@ class ClipCipher internal constructor(
         return open(payload.substring(BINARY_PREFIX.length))
     }
 
+    /** Encrypts a small preview thumbnail (stored inline in clips) as "e2t:" + base64(...). */
+    fun encryptThumbnail(data: ByteArray): String = THUMBNAIL_PREFIX + encode(seal(data))
+
+    fun decryptThumbnail(payload: String): ByteArray? {
+        if (!payload.startsWith(THUMBNAIL_PREFIX)) return null
+        return open(payload.substring(THUMBNAIL_PREFIX.length))
+    }
+
     private fun seal(data: ByteArray): ByteArray {
         val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
         val cipher = Cipher.getInstance(TRANSFORMATION).apply {
@@ -164,12 +172,14 @@ class ClipCipher internal constructor(
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val PREFIX = "e2:"
         private const val BINARY_PREFIX = "e2b:"
+        private const val THUMBNAIL_PREFIX = "e2t:"
         private const val IV_BYTES = 12
         private const val TAG_BITS = 128
 
         /**
-         * Largest plaintext (UTF-8 bytes) whose encrypted form stays within the 100,000-character
-         * content limit in firestore.rules: 3 + 4/3 * (12 + n + 16) <= 100,000.
+         * Largest text plaintext (UTF-8 bytes) we sync. firestore.rules allows up to 950,000
+         * characters so encrypted images (<=600 KB) fit, while text clips are intentionally capped
+         * lower to keep list snapshots fast and lightweight.
          */
         const val MAX_PLAINTEXT_BYTES = 74_000
 

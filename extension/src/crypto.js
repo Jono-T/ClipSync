@@ -16,6 +16,7 @@ const KDF_SALT = "clipbridge_e2e_v2";
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const TEXT_PREFIX = "e2:";
 const BINARY_PREFIX = "e2b:";
+const THUMBNAIL_PREFIX = "e2t:";
 const IV_BYTES = 12;
 
 /** Largest text (UTF-8 bytes) the app sends; matches ClipCipher.MAX_PLAINTEXT_BYTES. */
@@ -180,12 +181,17 @@ export async function createCipher({ roomKey, masterHex }) {
     roomKey,
     encryptText: async (text) => TEXT_PREFIX + (await seal(encoder.encode(text))),
     encryptBytes: async (bytes) => BINARY_PREFIX + (await seal(bytes)),
-    /** Returns {kind:"text", text} or {kind:"image", bytes}, or null if it isn't ours. */
+    encryptThumbnail: async (bytes) => THUMBNAIL_PREFIX + (await seal(bytes)),
+    /** Returns {kind:"text", text} or {kind:"image", bytes, isThumbnail?}, or null if it isn't ours. */
     async decrypt(payload) {
       if (typeof payload !== "string") return null;
+      if (payload.startsWith(THUMBNAIL_PREFIX)) {
+        const bytes = await open(payload.slice(THUMBNAIL_PREFIX.length));
+        return bytes ? { kind: "image", bytes, isThumbnail: true } : null;
+      }
       if (payload.startsWith(BINARY_PREFIX)) {
         const bytes = await open(payload.slice(BINARY_PREFIX.length));
-        return bytes ? { kind: "image", bytes } : null;
+        return bytes ? { kind: "image", bytes, isThumbnail: false } : null;
       }
       if (payload.startsWith(TEXT_PREFIX)) {
         const bytes = await open(payload.slice(TEXT_PREFIX.length));
