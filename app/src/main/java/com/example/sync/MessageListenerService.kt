@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Forwards message notifications (SMS, WhatsApp, and any other apps the user picks) to the
@@ -59,7 +61,14 @@ class MessageListenerService : NotificationListenerService() {
     private val lastForwardedText = ConcurrentHashMap<String, String>()
     /** Message documents per notification key, to mark them unanswerable when it goes away. */
     private val messageIdsByKey = ConcurrentHashMap<String, MutableList<String>>()
-    private val handledReplies = ConcurrentHashMap.newKeySet<String>()
+    /** Monotonic generation per key so an in-flight push after removal won't re-create an entry. */
+    private val keyGenerations = ConcurrentHashMap<String, Long>()
+    private val generationSeq = AtomicLong(0L)
+    /** Coalesces notifications received before settings finish loading. */
+    private val pendingStartupNotifications = ConcurrentHashMap<String, StatusBarNotification>()
+    private val waitingForConfig = AtomicBoolean(false)
+    /** Bounded set of recently handled reply IDs to prevent unbounded memory growth. */
+    private val handledReplies = LinkedHashMap<String, Boolean>(64, 0.75f, false)
     @Volatile private var lastPruneAt = 0L
 
     override fun onCreate() {
@@ -102,9 +111,18 @@ class MessageListenerService : NotificationListenerService() {
         // The settings load asynchronously when the listener connects; wait for them briefly
         // rather than dropping the first notification.
         if (!config.loaded) {
-            scope.launch {
-                withTimeoutOrNull(5_000) { preferences.configFlow.first { it.loaded } }?.let { config = it }
-                if (config.loaded) onNotificationPosted(sbn)
+            pendingStartupNotifications[sbn.key] = sbn
+            if (waitingForConfig.compareAndSet(false, true)) {
+                scope.launch {
+                    try {
+                        withTimeoutOrNull(5_000) { preferences.configFlow.first { it.loaded } }?.let { config = it }
+                        val pending = pendingStartupNotifications.values.toList()
+                        pendingStartupNotifications.clear()
+                        if (config.loaded) pending.forEach { onNotificationPosted(it) }
+                    } finally {
+                        waitingForConfig.set(false)
+                    }
+                }
             }
             return
         }
@@ -133,6 +151,9 @@ class MessageListenerService : NotificationListenerService() {
 
         val canReply = cfg.messageForwarding.allowReplies && findReplyAction(notification) != null
         val roomKey = cfg.roomKey
+        val sbnKey = sbn.key
+        val generation = generationSeq.incrementAndGet()
+        keyGenerations[sbnKey] = generation
         MessageForwardingStatus.noteNotification("$summary · ${messages.last().title}: forwarding")
         scope.launch {
             val cipher = preferences.cipherForRoom(roomKey)
@@ -145,8 +166,15 @@ class MessageListenerService : NotificationListenerService() {
                 try {
                     val id = repository.pushMessage(roomKey, cipher, deviceId, message, canReply)
                     MessageForwardingStatus.noteForwarded()
-                    messageIdsByKey.getOrPut(sbn.key) { mutableListOf() }.apply {
-                        synchronized(this) { add(id); if (size > 50) removeAt(0) }
+                    if (keyGenerations[sbnKey] == generation) {
+                        val list = messageIdsByKey.computeIfAbsent(sbnKey) { mutableListOf() }
+                        synchronized(list) {
+                            list.add(id)
+                            if (list.size > 50) list.removeAt(0)
+                        }
+                    } else if (canReply) {
+                        // Notification was dismissed while pushMessage was in flight.
+                        runCatching { repository.markNotReplyable(roomKey, listOf(id)) }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -160,6 +188,8 @@ class MessageListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        pendingStartupNotifications.remove(sbn.key)
+        keyGenerations.remove(sbn.key)
         lastForwardedAt.remove(sbn.key)
         lastForwardedText.remove(sbn.key)
         val ids = messageIdsByKey.remove(sbn.key) ?: return
@@ -274,7 +304,22 @@ class MessageListenerService : NotificationListenerService() {
         replyListenerFor = wanted
         val roomKey = cfg.roomKey
         replyRegistration = repository.listenForQueuedReplies(roomKey, deviceId) { reply ->
-            if (handledReplies.add(reply.id)) scope.launch { handleReply(roomKey, reply) }
+            if (markReplyHandled(reply.id)) scope.launch { handleReply(roomKey, reply) }
+        }
+    }
+
+    private fun markReplyHandled(replyId: String): Boolean {
+        synchronized(handledReplies) {
+            if (handledReplies.containsKey(replyId)) return false
+            handledReplies[replyId] = true
+            while (handledReplies.size > MAX_HANDLED_REPLIES) {
+                val eldest = handledReplies.entries.iterator()
+                if (eldest.hasNext()) {
+                    eldest.next()
+                    eldest.remove()
+                }
+            }
+            return true
         }
     }
 
@@ -333,6 +378,7 @@ class MessageListenerService : NotificationListenerService() {
         private const val REPLY_TIMEOUT_MS = 15 * 60 * 1000L
         private const val PRUNE_EVERY_MS = 6 * 60 * 60 * 1000L
         private const val KEEP_MESSAGES_MS = 3 * 24 * 60 * 60 * 1000L
+        private const val MAX_HANDLED_REPLIES = 500
 
         fun findReplyAction(notification: Notification): NotificationCompat.Action? {
             val actions = (0 until NotificationCompat.getActionCount(notification))

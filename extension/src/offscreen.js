@@ -374,8 +374,9 @@ async function notify(clip, copied) {
 }
 
 async function thumbnail(bytes) {
+  let bitmap = null;
   try {
-    const bitmap = await createImageBitmap(new Blob([bytes], { type: C.imageMimeType(bytes) }));
+    bitmap = await createImageBitmap(new Blob([bytes], { type: C.imageMimeType(bytes) }));
     const scale = Math.min(1, 360 / Math.max(bitmap.width, bitmap.height));
     const canvas = document.createElement("canvas");
     canvas.width = Math.round(bitmap.width * scale);
@@ -384,6 +385,8 @@ async function thumbnail(bytes) {
     return canvas.toDataURL("image/jpeg", 0.8);
   } catch {
     return undefined;
+  } finally {
+    bitmap?.close();
   }
 }
 

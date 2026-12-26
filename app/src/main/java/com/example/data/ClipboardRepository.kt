@@ -459,7 +459,7 @@ class ClipboardRepository(
         backgroundMode: BackgroundAccessMode,
         appVersion: String = BuildConfig.VERSION_NAME
     ): Result<Unit> {
-        val cleanId = deviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128).ifBlank { "android_device" }
+        val cleanId = sanitizeDeviceId(deviceId)
         var docPath = "syncRooms/$roomKey/devices/$cleanId"
         return try {
             val validKey = validateRoomKey(roomKey)
@@ -504,14 +504,15 @@ class ClipboardRepository(
     }
 
     suspend fun deleteDevice(roomKey: String, deviceId: String): Result<Unit> {
-        var docPath = "syncRooms/$roomKey/devices/$deviceId"
+        require(deviceId.isNotBlank()) { "Device ID must not be blank." }
+        val cleanId = sanitizeDeviceId(deviceId)
+        var docPath = "syncRooms/$roomKey/devices/$cleanId"
         return try {
             val validKey = validateRoomKey(roomKey)
-            require(deviceId.isNotBlank()) { "Device ID must not be blank." }
-            val docRef = db.collection("syncRooms").document(validKey).collection("devices").document(deviceId)
+            val docRef = db.collection("syncRooms").document(validKey).collection("devices").document(cleanId)
             docPath = docRef.path
             docRef.delete().await()
-            registeredDevices.remove("$validKey/$deviceId")
+            registeredDevices.remove("$validKey/$cleanId")
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -520,6 +521,9 @@ class ClipboardRepository(
             Result.failure(e)
         }
     }
+
+    private fun sanitizeDeviceId(deviceId: String): String =
+        deviceId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128).ifBlank { "android_device" }
 
     companion object {
         private val ROOM_KEY_REGEX = Regex("^[a-f0-9]{64}$")

@@ -4,23 +4,27 @@ import * as C from "./crypto.js";
 /** JPEG (WebP if transparent), at most 2048 px and 600 KB. Null if it can't fit. */
 export async function encodeImage(blob) {
   const bitmap = await createImageBitmap(blob);
-  let scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
-  const transparent = /png|webp|gif/.test(blob.type) && hasTransparency(bitmap);
-  const type = transparent ? "image/webp" : "image/jpeg";
-  for (let step = 0; step < 6; step++) {
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-    const ctx = canvas.getContext("2d");
-    if (!transparent) { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height); }
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    for (const quality of [0.85, 0.7, 0.55]) {
-      const out = await new Promise((resolve) => canvas.toBlob(resolve, type, quality));
-      if (out && out.size <= C.MAX_IMAGE_BYTES) return new Uint8Array(await out.arrayBuffer());
+  try {
+    let scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+    const transparent = /png|webp|gif/.test(blob.type) && hasTransparency(bitmap);
+    const type = transparent ? "image/webp" : "image/jpeg";
+    for (let step = 0; step < 6; step++) {
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      const ctx = canvas.getContext("2d");
+      if (!transparent) { ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.85, 0.7, 0.55]) {
+        const out = await new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+        if (out && out.size <= C.MAX_IMAGE_BYTES) return new Uint8Array(await out.arrayBuffer());
+      }
+      scale *= 0.75;
     }
-    scale *= 0.75;
+    return null;
+  } finally {
+    bitmap.close();
   }
-  return null;
 }
 
 function hasTransparency(bitmap) {
@@ -37,20 +41,25 @@ function hasTransparency(bitmap) {
 /** The async clipboard API only accepts PNG images. */
 export async function toPngBlob(bytes) {
   const bitmap = await createImageBitmap(new Blob([bytes], { type: C.imageMimeType(bytes) }));
-  const canvas = document.createElement("canvas");
-  canvas.width = bitmap.width;
-  canvas.height = bitmap.height;
-  canvas.getContext("2d").drawImage(bitmap, 0, 0);
-  return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    return await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  } finally {
+    bitmap.close();
+  }
 }
 
 /** Small JPEG thumbnail (<=256px, <=24 KB) stored inline in the clip doc. Null if it can't fit. */
 export async function encodeThumbnail(bytesOrBlob, maxDimension = 256, maxBytes = 24_000) {
+  let bitmap = null;
   try {
     const blob = bytesOrBlob instanceof Blob
       ? bytesOrBlob
       : new Blob([bytesOrBlob], { type: C.imageMimeType(bytesOrBlob) });
-    const bitmap = await createImageBitmap(blob);
+    bitmap = await createImageBitmap(blob);
     let scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height));
     for (let step = 0; step < 4; step++) {
       const canvas = document.createElement("canvas");
@@ -69,6 +78,8 @@ export async function encodeThumbnail(bytesOrBlob, maxDimension = 256, maxBytes 
     return null;
   } catch {
     return null;
+  } finally {
+    bitmap?.close();
   }
 }
 

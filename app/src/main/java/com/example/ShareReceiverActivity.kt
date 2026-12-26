@@ -23,7 +23,10 @@ import kotlinx.coroutines.withContext
 class ShareReceiverActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (savedInstanceState != null) return
+        if (savedInstanceState != null) {
+            finish()
+            return
+        }
         val shared = intent
         lifecycleScope.launch {
             val message = runCatching { send(shared) }.getOrElse { it.localizedMessage ?: "Couldn't send" }

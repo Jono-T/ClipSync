@@ -13,6 +13,8 @@ import android.os.Process
 import android.util.Log
 import com.example.data.BackgroundAccessMode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import moe.shizuku.server.IShizukuService
 import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -441,11 +443,26 @@ object ShizukuBridge {
                         "cmd appops set $pkg WRITE_CLIPBOARD allow && " +
                         "dumpsys deviceidle whitelist +$pkg"
                 val remoteProcess = service.newProcess(arrayOf("sh", "-c", command), null, null)
-                val exitCode = remoteProcess.waitFor()
-                val stdout = ParcelFileDescriptor.AutoCloseInputStream(remoteProcess.inputStream)
-                    .bufferedReader().use { it.readText().trim() }
-                val stderr = ParcelFileDescriptor.AutoCloseInputStream(remoteProcess.errorStream)
-                    .bufferedReader().use { it.readText().trim() }
+                val (exitCode, stdout, stderr) = try {
+                    coroutineScope {
+                        val stdoutDeferred = async(Dispatchers.IO) {
+                            runCatching {
+                                ParcelFileDescriptor.AutoCloseInputStream(remoteProcess.inputStream)
+                                    .bufferedReader().use { it.readText().trim() }
+                            }.getOrDefault("")
+                        }
+                        val stderrDeferred = async(Dispatchers.IO) {
+                            runCatching {
+                                ParcelFileDescriptor.AutoCloseInputStream(remoteProcess.errorStream)
+                                    .bufferedReader().use { it.readText().trim() }
+                            }.getOrDefault("")
+                        }
+                        val code = remoteProcess.waitFor()
+                        Triple(code, stdoutDeferred.await(), stderrDeferred.await())
+                    }
+                } finally {
+                    runCatching { remoteProcess.destroy() }
+                }
 
                 val appOpOk = hasReadClipboardAppOp(context)
                 if (exitCode == 0 || appOpOk) {

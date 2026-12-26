@@ -56,7 +56,11 @@ export function parsePairingText(text) {
   if (/^clipbridge:\/\//i.test(trimmed)) {
     const match = trimmed.match(/[?&]code=([^&#]+)/);
     if (!match) return null;
-    candidate = decodeURIComponent(match[1]);
+    try {
+      candidate = decodeURIComponent(match[1]);
+    } catch {
+      return null;
+    }
   }
   // A bare code is letters/digits with optional dashes or spaces; anything else (a URL) isn't.
   if (!/^[A-Za-z0-9\- ]+$/.test(candidate)) return null;

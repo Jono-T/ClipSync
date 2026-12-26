@@ -47,6 +47,7 @@ test("round-trips and rejects other rooms and tampering", async () => {
 test("pairing codes and links match the Android format", () => {
   assert.equal(pairingLink("k7m9p4x2"), "clipbridge://pair?code=K7M9-P4X2");
   assert.equal(parsePairingText("clipbridge://pair?code=K7M9-P4X2"), "K7M9-P4X2");
+  assert.equal(parsePairingText("clipbridge://pair?code=%E0%A4%A"), null);
   assert.equal(parsePairingText(" k7m9 p4x2 "), "K7M9-P4X2");
   assert.equal(parsePairingText("https://example.com"), null);
   const code = generateCode();

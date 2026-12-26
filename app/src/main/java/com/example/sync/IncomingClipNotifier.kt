@@ -24,6 +24,7 @@ import com.example.data.ImageClipCodec
 object IncomingClipNotifier {
     private const val CHANNEL_ID = "clipbridge_incoming_clips"
     private const val NOTIFICATION_ID = 2001
+    private const val REQUEST_CODE_COPY = 1
     private const val PREVIEW_CHARS = 400
 
     fun createChannel(context: Context) {
@@ -86,14 +87,15 @@ object IncomingClipNotifier {
         }
 
         if (!copied && clip.id.isNotBlank()) {
-            val copyIntent = PendingIntent.getService(
-                context,
-                clip.id.hashCode(),
-                Intent(context, ClipboardSyncService::class.java)
-                    .setAction(ClipboardSyncService.ACTION_COPY_CLIP)
-                    .putExtra(ClipboardSyncService.EXTRA_CLIP_ID, clip.id),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
+            val actionIntent = Intent(context, ClipboardSyncService::class.java)
+                .setAction(ClipboardSyncService.ACTION_COPY_CLIP)
+                .putExtra(ClipboardSyncService.EXTRA_CLIP_ID, clip.id)
+            val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            val copyIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(context, REQUEST_CODE_COPY, actionIntent, flags)
+            } else {
+                PendingIntent.getService(context, REQUEST_CODE_COPY, actionIntent, flags)
+            }
             builder.addAction(0, context.getString(R.string.incoming_copy_action), copyIntent)
         }
 

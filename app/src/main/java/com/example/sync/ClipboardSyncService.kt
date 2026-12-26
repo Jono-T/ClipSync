@@ -284,7 +284,6 @@ class ClipboardSyncService : Service() {
         }
         if (result.isSuccess) {
             lastOutgoingHash = hash
-            lastIncomingHash = ""
             preferences.setLastSyncedHash(hash)
             if (clip is LocalClip.Text) {
                 pendingQueue.markSucceeded(config.roomKey, hash)
@@ -327,7 +326,6 @@ class ClipboardSyncService : Service() {
                         if (res.isSuccess) {
                             pendingQueue.markSucceeded(entry.roomKey, entry.hash)
                             lastOutgoingHash = entry.hash
-                            lastIncomingHash = ""
                             preferences.setLastSyncedHash(entry.hash)
                             _lastEventText.value = "Synced queued copy"
                         } else {
@@ -442,13 +440,18 @@ class ClipboardSyncService : Service() {
     private suspend fun writeToSystemClipboard(roomKey: String, clip: ClipboardItem): Boolean {
         val image = if (clip.isImage) repository.loadFullImageBytes(roomKey, clip) else null
         if (image == null && !clip.isImage && ShizukuBridge.writeClipboardViaShizuku(clip.content)) return true
+        val data = runCatching {
+            if (image != null) {
+                withContext(Dispatchers.IO) { SharedImageStore.clipDataFor(applicationContext, image) }
+            } else {
+                newClipData(clip.content)
+            }
+        }.getOrElse {
+            Log.w(TAG, "Failed to prepare incoming clip for system clipboard", it)
+            return false
+        }
         return withContext(Dispatchers.Main) {
             runCatching {
-                val data = if (image != null) {
-                    SharedImageStore.clipDataFor(applicationContext, image)
-                } else {
-                    newClipData(clip.content)
-                }
                 clipboardManager.setPrimaryClip(data)
                 true
             }.getOrElse {

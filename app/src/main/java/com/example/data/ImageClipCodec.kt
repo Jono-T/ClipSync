@@ -51,22 +51,36 @@ object ImageClipCodec {
     /** Reads and re-encodes the image at [uri]; null if it can't be read or won't fit. */
     fun encodeForSync(context: Context, uri: Uri): ByteArray? {
         val bitmap = decodeUri(context, uri) ?: return null
-        return compressToFit(bitmap)
+        return try {
+            compressToFit(bitmap)
+        } finally {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
     }
 
     fun compressToFit(source: Bitmap): ByteArray? {
         var bitmap = source
         val transparent = source.hasAlpha()
-        repeat(MAX_SHRINK_STEPS) {
-            for (quality in QUALITY_STEPS) {
-                val bytes = compress(bitmap, transparent, quality)
-                if (bytes.size <= MAX_ENCODED_BYTES) return bytes
+        try {
+            repeat(MAX_SHRINK_STEPS) {
+                for (quality in QUALITY_STEPS) {
+                    val bytes = compress(bitmap, transparent, quality)
+                    if (bytes.size <= MAX_ENCODED_BYTES) return bytes
+                }
+                val w = (bitmap.width * 0.75f).roundToInt().coerceAtLeast(1)
+                val h = (bitmap.height * 0.75f).roundToInt().coerceAtLeast(1)
+                val next = Bitmap.createScaledBitmap(bitmap, w, h, true)
+                if (bitmap !== source && bitmap !== next && !bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+                bitmap = next
             }
-            val w = (bitmap.width * 0.75f).roundToInt().coerceAtLeast(1)
-            val h = (bitmap.height * 0.75f).roundToInt().coerceAtLeast(1)
-            bitmap = Bitmap.createScaledBitmap(bitmap, w, h, true)
+            return null
+        } finally {
+            if (bitmap !== source && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
         }
-        return null
     }
 
     /** Decodes [bytes] at roughly [maxDimension] on the longest side, for thumbnails. */
@@ -92,16 +106,21 @@ object ImageClipCodec {
         } else {
             decoded
         }
-        return runCatching {
-            for (quality in intArrayOf(70, 52, 36, 24)) {
-                val out = ByteArrayOutputStream().use {
-                    scaled.compress(Bitmap.CompressFormat.JPEG, quality, it)
-                    it.toByteArray()
+        return try {
+            runCatching {
+                for (quality in intArrayOf(70, 52, 36, 24)) {
+                    val out = ByteArrayOutputStream().use {
+                        scaled.compress(Bitmap.CompressFormat.JPEG, quality, it)
+                        it.toByteArray()
+                    }
+                    if (out.size <= maxBytes) return out
                 }
-                if (out.size <= maxBytes) return out
-            }
-            null
-        }.getOrNull()
+                null
+            }.getOrNull()
+        } finally {
+            if (scaled !== decoded && !scaled.isRecycled) scaled.recycle()
+            if (!decoded.isRecycled) decoded.recycle()
+        }
     }
 
     private fun compress(bitmap: Bitmap, transparent: Boolean, quality: Int): ByteArray {
@@ -142,12 +161,14 @@ object ImageClipCodec {
             } ?: return@runCatching null
             val scale = scaleToFit(decoded.width, decoded.height)
             if (scale < 1f) {
-                Bitmap.createScaledBitmap(
+                val scaled = Bitmap.createScaledBitmap(
                     decoded,
                     (decoded.width * scale).roundToInt().coerceAtLeast(1),
                     (decoded.height * scale).roundToInt().coerceAtLeast(1),
                     true
                 )
+                if (scaled !== decoded && !decoded.isRecycled) decoded.recycle()
+                scaled
             } else {
                 decoded
             }
